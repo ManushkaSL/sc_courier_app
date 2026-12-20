@@ -30,6 +30,16 @@
 	<string>SC Courier needs your location to track deliveries.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>SC Courier needs background location access to track deliveries when the app is minimised.</string>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>tel</string>
+		<string>sms</string>
+		<string>comgooglemaps</string>
+	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>location</string>
+	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Allow camera access to capture NIC photos for registration.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

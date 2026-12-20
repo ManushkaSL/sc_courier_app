@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../theme/app_theme.dart';
+
 /// Work state a rider sets for themselves.
 ///
 /// The [key] values are what the `rider.availability` column stores, so the
@@ -11,21 +13,21 @@ enum RiderAvailability {
     label: 'Available',
     description: 'Ready to receive new deliveries',
     icon: Icons.check_circle_outline,
-    color: Color(0xFF4ADE80),
+    color: AppColors.success,
   ),
   onDelivery(
     key: 'on_delivery',
     label: 'On delivery',
     description: 'Working on a delivery right now',
     icon: Icons.local_shipping_outlined,
-    color: Color(0xFFF97316),
+    color: AppColors.brand,
   ),
   offline(
     key: 'offline',
     label: 'Offline',
     description: 'Not working, do not assign deliveries',
     icon: Icons.do_not_disturb_on_outlined,
-    color: Color(0xFF9AA0A6),
+    color: AppColors.textFaint,
   );
 
   const RiderAvailability({

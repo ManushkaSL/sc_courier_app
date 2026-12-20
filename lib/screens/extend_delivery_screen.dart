@@ -1,6 +1,9 @@
-import 'dart:ui';
 import 'package:flutter/material.dart';
+
 import '../services/supabase_service.dart';
+import '../theme/app_theme.dart';
+import '../utils/validators.dart';
+import '../widgets/app_ui.dart';
 
 class ExtendDeliveryScreen extends StatefulWidget {
   const ExtendDeliveryScreen({super.key});
@@ -12,443 +15,280 @@ class ExtendDeliveryScreen extends StatefulWidget {
 }
 
 class _ExtendDeliveryScreenState extends State<ExtendDeliveryScreen> {
-  final _senderNameController = TextEditingController();
-  final _receiverNameController = TextEditingController();
-  final _locationController = TextEditingController();
+  static const double _pricePerKm = 50.0;
+
+  final _formKey = GlobalKey<FormState>();
+  final _pickupController = TextEditingController();
+  final _dropController = TextEditingController();
+  final _recipientNameController = TextEditingController();
+  final _recipientPhoneController = TextEditingController();
+  final _packageController = TextEditingController();
   final _distanceController = TextEditingController();
   final _supabaseService = SupabaseService();
 
-  final double pricePerKm = 50.0; // Fixed price per km
-  double totalPrice = 0.0;
+  bool _isSubmitting = false;
+
+  double? get _distanceKm {
+    final value = double.tryParse(_distanceController.text.trim());
+    return value != null && value > 0 ? value : null;
+  }
+
+  double get _totalPrice => (_distanceKm ?? 0) * _pricePerKm;
 
   @override
   void initState() {
     super.initState();
-    _distanceController.addListener(_calculatePrice);
-  }
-
-  void _calculatePrice() {
-    if (_distanceController.text.isNotEmpty) {
-      try {
-        final distance = double.parse(_distanceController.text);
-        setState(() {
-          totalPrice = distance * pricePerKm;
-        });
-      } catch (_) {
-        setState(() => totalPrice = 0.0);
-      }
-    } else {
-      setState(() => totalPrice = 0.0);
-    }
-  }
-
-  void _submitDelivery() {
-    if (_senderNameController.text.isEmpty ||
-        _receiverNameController.text.isEmpty ||
-        _locationController.text.isEmpty ||
-        _distanceController.text.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Please fill all fields'),
-          backgroundColor: Colors.redAccent,
-        ),
-      );
-      return;
-    }
-
-    // Show confirmation dialog
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: const Color(0xFF2A2A2A),
-        title: const Text(
-          'Confirm Delivery',
-          style: TextStyle(color: Colors.white),
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _DetailRow(label: 'Sender', value: _senderNameController.text),
-            _DetailRow(label: 'Receiver', value: _receiverNameController.text),
-            _DetailRow(label: 'Location', value: _locationController.text),
-            _DetailRow(
-              label: 'Distance',
-              value: '${_distanceController.text} km',
-            ),
-            const Divider(color: Colors.white24),
-            _DetailRow(
-              label: 'Price',
-              value: '₨${totalPrice.toStringAsFixed(2)}',
-              isHighlight: true,
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text(
-              'Cancel',
-              style: TextStyle(color: Colors.white70),
-            ),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              Navigator.pop(context);
-              _submitToSupabase();
-            },
-            child: const Text('Submit'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _submitToSupabase() async {
-    try {
-      await _supabaseService.createDelivery(
-        pickupAddress: _senderNameController.text,
-        deliveryAddress: _locationController.text,
-        distance: double.parse(_distanceController.text),
-        price: totalPrice,
-        packageDescription: 'Delivery package',
-        recipientName: _receiverNameController.text,
-      );
-
-      if (!mounted) return;
-      _showSuccessDialog();
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Error submitting delivery: $e'),
-            backgroundColor: Colors.redAccent,
-          ),
-        );
-      }
-    }
-  }
-
-  void _showSuccessDialog() {
-    showDialog(
-      context: context,
-      builder: (context) => AlertDialog(
-        backgroundColor: const Color(0xFF2A2A2A),
-        icon: const Icon(
-          Icons.check_circle,
-          color: Color(0xFF4ADE80),
-          size: 64,
-        ),
-        title: const Text(
-          'Delivery Submitted',
-          style: TextStyle(color: Colors.white),
-        ),
-        content: const Text(
-          'Your delivery has been successfully submitted and added to your active deliveries.',
-          textAlign: TextAlign.center,
-          style: TextStyle(color: Colors.white70),
-        ),
-        actions: [
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton(
-              onPressed: () {
-                Navigator.pop(context); // Close dialog
-                Navigator.pop(context); // Go back to dashboard
-              },
-              child: const Text('Back to Dashboard'),
-            ),
-          ),
-        ],
-      ),
-    );
+    _distanceController.addListener(() => setState(() {}));
   }
 
   @override
   void dispose() {
-    _senderNameController.dispose();
-    _receiverNameController.dispose();
-    _locationController.dispose();
+    _pickupController.dispose();
+    _dropController.dispose();
+    _recipientNameController.dispose();
+    _recipientPhoneController.dispose();
+    _packageController.dispose();
     _distanceController.dispose();
     super.dispose();
+  }
+
+  String _formatPrice(double value) => 'LKR ${value.toStringAsFixed(2)}';
+
+  Future<void> _submit() async {
+    FocusScope.of(context).unfocus();
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+
+    final confirmed = await confirmAction(
+      context,
+      title: 'Add this delivery?',
+      message:
+          '${_pickupController.text.trim()}  →  ${_dropController.text.trim()}\n'
+          '${_distanceKm!.toStringAsFixed(1)} km · ${_formatPrice(_totalPrice)}',
+      confirmLabel: 'Add delivery',
+    );
+    if (!confirmed || !mounted) return;
+
+    setState(() => _isSubmitting = true);
+    try {
+      final package = _packageController.text.trim();
+      final phone = _recipientPhoneController.text.trim();
+      await _supabaseService.createDelivery(
+        pickupAddress: _pickupController.text.trim(),
+        deliveryAddress: _dropController.text.trim(),
+        distance: _distanceKm!,
+        price: _totalPrice,
+        packageDescription: package.isEmpty ? null : package,
+        recipientName: _recipientNameController.text.trim(),
+        recipientPhone: phone.isEmpty ? null : phone,
+      );
+      if (!mounted) return;
+      showAppSnack(context, 'Delivery added');
+      Navigator.pop(context, true);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isSubmitting = false);
+      showAppSnack(context, 'Could not add delivery: $e', error: true);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      extendBodyBehindAppBar: true,
-      appBar: AppBar(
-        title: const Text('Extend Delivery'),
-        backgroundColor: Colors.transparent,
-        foregroundColor: Colors.white,
-        elevation: 0,
+      appBar: AppBar(title: const Text('New delivery')),
+      body: Form(
+        key: _formKey,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
+          children: [
+            const SectionLabel('Route'),
+            AppTextField(
+              controller: _pickupController,
+              label: 'Pickup address',
+              icon: Icons.radio_button_checked_rounded,
+              textCapitalization: TextCapitalization.words,
+              validator: (v) =>
+                  Validators.validateRequired(v, 'Pickup address'),
+            ),
+            AppTextField(
+              controller: _dropController,
+              label: 'Drop-off address',
+              icon: Icons.location_on_outlined,
+              textCapitalization: TextCapitalization.words,
+              validator: (v) =>
+                  Validators.validateRequired(v, 'Drop-off address'),
+            ),
+            AppTextField(
+              controller: _distanceController,
+              label: 'Distance (km)',
+              icon: Icons.straighten_rounded,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              validator: (v) {
+                final value = double.tryParse((v ?? '').trim());
+                if (value == null || value <= 0) {
+                  return 'Enter the distance in km';
+                }
+                return null;
+              },
+            ),
+            const SizedBox(height: 10),
+            const SectionLabel('Recipient'),
+            AppTextField(
+              controller: _recipientNameController,
+              label: 'Recipient name',
+              icon: Icons.person_outline_rounded,
+              textCapitalization: TextCapitalization.words,
+              validator: Validators.validateName,
+            ),
+            AppTextField(
+              controller: _recipientPhoneController,
+              label: 'Recipient phone (optional)',
+              icon: Icons.phone_outlined,
+              keyboardType: TextInputType.phone,
+              validator: (v) => (v ?? '').trim().isEmpty
+                  ? null
+                  : Validators.validatePhoneNumber(v),
+            ),
+            AppTextField(
+              controller: _packageController,
+              label: 'Parcel description (optional)',
+              icon: Icons.inventory_2_outlined,
+              textInputAction: TextInputAction.done,
+              textCapitalization: TextCapitalization.sentences,
+            ),
+            const SizedBox(height: 10),
+            _PriceCard(
+              distanceKm: _distanceKm,
+              pricePerKm: _pricePerKm,
+              total: _formatPrice(_totalPrice),
+            ),
+          ],
+        ),
       ),
-      body: Container(
+      bottomNavigationBar: Container(
         decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [Color(0xFF1A1A1A), Color(0xFF212121), Color(0xFF1A1A1A)],
-          ),
+          color: AppColors.background,
+          border: Border(top: BorderSide(color: AppColors.border)),
         ),
         child: SafeArea(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // Info card
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(20),
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.06),
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.10),
-                        ),
-                      ),
-                      padding: const EdgeInsets.all(20),
-                      child: Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.all(12),
-                            decoration: BoxDecoration(
-                              color: const Color(
-                                0xFFF97316,
-                              ).withValues(alpha: 0.15),
-                              shape: BoxShape.circle,
-                            ),
-                            child: const Icon(
-                              Icons.info_outline,
-                              color: Color(0xFFF97316),
-                              size: 24,
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          const Expanded(
-                            child: Text(
-                              'Enter delivery details below',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 14,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 24),
-                // Form fields
-                _buildFormField(
-                  label: 'Sender Name',
-                  hint: 'Enter sender name',
-                  controller: _senderNameController,
-                  icon: Icons.person_outline,
-                ),
-                const SizedBox(height: 16),
-                _buildFormField(
-                  label: 'Receiver Name',
-                  hint: 'Enter receiver name',
-                  controller: _receiverNameController,
-                  icon: Icons.person_outline,
-                ),
-                const SizedBox(height: 16),
-                _buildFormField(
-                  label: 'Delivery Location',
-                  hint: 'Enter location address',
-                  controller: _locationController,
-                  icon: Icons.location_on_outlined,
-                ),
-                const SizedBox(height: 16),
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Text(
-                      'Distance (km)',
-                      style: TextStyle(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 12),
+            child: FilledButton.icon(
+              onPressed: _isSubmitting ? null : _submit,
+              icon: _isSubmitting
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.4,
                         color: Colors.white,
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
                       ),
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _distanceController,
-                            keyboardType: const TextInputType.numberWithOptions(
-                              decimal: true,
-                            ),
-                            style: const TextStyle(color: Colors.white),
-                            decoration: InputDecoration(
-                              hintText: 'Enter distance',
-                              prefixIcon: const Icon(
-                                Icons.straighten,
-                                color: Color(0xFFF97316),
-                              ),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(16),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 12,
-                          ),
-                          decoration: BoxDecoration(
-                            color: const Color(
-                              0xFFF97316,
-                            ).withValues(alpha: 0.15),
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(
-                              color: const Color(
-                                0xFFF97316,
-                              ).withValues(alpha: 0.4),
-                            ),
-                          ),
-                          child: const Text(
-                            '₨50/km',
-                            style: TextStyle(
-                              color: Color(0xFFF97316),
-                              fontSize: 14,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 24),
-                // Price card
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(20),
-                  child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF4ADE80).withValues(alpha: 0.1),
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(
-                          color: const Color(0xFF4ADE80).withValues(alpha: 0.3),
-                        ),
-                      ),
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            'Total Price',
-                            style: TextStyle(
-                              color: Colors.white70,
-                              fontSize: 14,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            '₨${totalPrice.toStringAsFixed(2)}',
-                            style: const TextStyle(
-                              color: Color(0xFF4ADE80),
-                              fontSize: 32,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
+                    )
+                  : const Icon(Icons.add_rounded),
+              label: Text(_isSubmitting ? 'Adding…' : 'Add delivery'),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PriceCard extends StatelessWidget {
+  final double? distanceKm;
+  final double pricePerKm;
+  final String total;
+
+  const _PriceCard({
+    required this.distanceKm,
+    required this.pricePerKm,
+    required this.total,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return AppCard(
+      gradient: LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: [
+          AppColors.brand.withValues(alpha: 0.22),
+          AppColors.brandDeep.withValues(alpha: 0.08),
+        ],
+      ),
+      borderColor: AppColors.brand.withValues(alpha: 0.35),
+      padding: const EdgeInsets.all(18),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Delivery fee',
+                  style: TextStyle(
+                    color: AppColors.textMuted,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
-                const SizedBox(height: 32),
-                // Submit button
-                ElevatedButton(
-                  onPressed: _submitDelivery,
-                  style: ElevatedButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(vertical: 16),
-                  ),
-                  child: const Text(
-                    'Submit for Approve',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                const SizedBox(height: 4),
+                AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 180),
+                  child: Text(
+                    total,
+                    key: ValueKey(total),
+                    style: const TextStyle(
+                      color: AppColors.text,
+                      fontSize: 28,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: -0.5,
+                    ),
                   ),
                 ),
               ],
             ),
           ),
-        ),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              _Pill('LKR ${pricePerKm.toStringAsFixed(0)} / km'),
+              const SizedBox(height: 8),
+              _Pill(
+                distanceKm == null
+                    ? '— km'
+                    : '${distanceKm!.toStringAsFixed(1)} km',
+              ),
+            ],
+          ),
+        ],
       ),
-    );
-  }
-
-  Widget _buildFormField({
-    required String label,
-    required String hint,
-    required TextEditingController controller,
-    required IconData icon,
-  }) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          label,
-          style: const TextStyle(
-            color: Colors.white,
-            fontSize: 14,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        const SizedBox(height: 8),
-        TextField(
-          controller: controller,
-          style: const TextStyle(color: Colors.white),
-          decoration: InputDecoration(
-            hintText: hint,
-            prefixIcon: Icon(icon, color: const Color(0xFFF97316)),
-            border: OutlineInputBorder(borderRadius: BorderRadius.circular(16)),
-          ),
-        ),
-      ],
     );
   }
 }
 
-class _DetailRow extends StatelessWidget {
-  final String label;
-  final String value;
-  final bool isHighlight;
+class _Pill extends StatelessWidget {
+  final String text;
 
-  const _DetailRow({
-    required this.label,
-    required this.value,
-    this.isHighlight = false,
-  });
+  const _Pill(this.text);
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Text(label, style: TextStyle(color: Colors.white70, fontSize: 14)),
-          Text(
-            value,
-            style: TextStyle(
-              color: isHighlight ? const Color(0xFF4ADE80) : Colors.white,
-              fontSize: isHighlight ? 16 : 14,
-              fontWeight: isHighlight ? FontWeight.w700 : FontWeight.w500,
-            ),
-          ),
-        ],
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: AppColors.background.withValues(alpha: 0.5),
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        text,
+        style: const TextStyle(
+          color: AppColors.brandLight,
+          fontSize: 12,
+          fontWeight: FontWeight.w700,
+        ),
       ),
     );
   }

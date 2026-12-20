@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../theme/app_theme.dart';
+
 /// One row of `public.notifications`: the in-app copy of a push, kept so a
 /// swiped-away notification is not lost.
 class AppNotification {
@@ -48,15 +50,15 @@ class AppNotification {
   Color get color {
     switch (type) {
       case 'trip_assigned':
-        return const Color(0xFF4ADE80);
+        return AppColors.success;
       case 'delivery_added':
-        return const Color(0xFF60A5FA);
+        return AppColors.info;
       case 'delivery_cancelled':
-        return const Color(0xFFF87171);
+        return AppColors.danger;
       case 'delivery_reassigned':
-        return const Color(0xFFFFB020);
+        return AppColors.warning;
       default:
-        return const Color(0xFFF97316);
+        return AppColors.brand;
     }
   }
 

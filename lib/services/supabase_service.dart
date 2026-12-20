@@ -126,10 +126,18 @@ class SupabaseService {
     }
   }
 
+  /// Deletes this login through the `delete_my_account` database function
+  /// (docs/rider-app-fixes.sql), which also unlinks the rider row so the NIC
+  /// can be registered again. Signs out either way.
   Future<void> deleteCurrentUser() async {
-    // Supabase user deletion requires a service-role key and should be done by
-    // an Edge Function/admin backend. The client signs out to avoid a bad state.
-    await signOut();
+    try {
+      await _client.rpc('delete_my_account');
+    } on PostgrestException catch (error) {
+      if (!_isMissingFunction(error)) rethrow;
+      debugPrint('delete_my_account is not installed; only signing out.');
+    } finally {
+      await signOut();
+    }
   }
 
   // Storage
@@ -351,12 +359,12 @@ class SupabaseService {
       updateCandidates,
       profile,
     );
-    final savedProfile =
-        updatedProfile ?? await _updateBestExistingRiderProfile(profile);
+    // No fallback to "some other rider row": the old one picked the most
+    // complete row it could read and overwrote it, which with an open rider
+    // table meant writing this login's details over another rider's record.
+    final savedProfile = updatedProfile;
     if (savedProfile == null) {
-      throw Exception(
-        'No matching rider row was found in Supabase. Run the rider user_id SQL setup or check the rider table.',
-      );
+      throw Exception(_riderRowNotFoundMessage('your profile was not saved'));
     }
     await _cacheUserProfile(userId, savedProfile);
   }
@@ -415,7 +423,7 @@ class SupabaseService {
           final rows = await _client
               .from(riderTable)
               .update(payload)
-              .eq(candidate.key, candidate.value)
+              .whereRiderCandidate(candidate, claimantId: currentUser?.id)
               .select();
 
           final profile = _bestRiderProfile(rows);
@@ -450,9 +458,17 @@ class SupabaseService {
       }
     }
 
-    throw Exception(
-      'No matching rider row was found in Supabase, so availability was not saved.',
-    );
+    throw Exception(_riderRowNotFoundMessage('availability was not saved'));
+  }
+
+  /// Explains a missing rider row in terms of the two causes seen in practice
+  /// and the script that fixes both.
+  String _riderRowNotFoundMessage(String consequence) {
+    final email = currentUser?.email ?? 'this login';
+    return 'No rider record is linked to $email, so $consequence. Either the '
+        'rider row has a different email and no user_id, or row level '
+        'security hides it. Run docs/fix-rider-access.sql in the Supabase SQL '
+        'editor.';
   }
 
   /// Availability currently stored for [profile], defaulting to offline.
@@ -491,6 +507,12 @@ class SupabaseService {
           event: PostgresChangeEvent.all,
           schema: 'public',
           table: tripTable,
+          callback: (_) => onChange(),
+        )
+        .onPostgresChanges(
+          event: PostgresChangeEvent.all,
+          schema: 'public',
+          table: personalDeliveryTable,
           callback: (_) => onChange(),
         )
         .subscribe();
@@ -648,6 +670,30 @@ class SupabaseService {
   // raw columns left in place alongside them.
   static const deliveryTable = 'delivery';
   static const tripTable = 'trip';
+  static const personalDeliveryTable = 'personal_delivery';
+
+  /// `personal_delivery.pd_id` and `delivery.del_id` are separate sequences
+  /// that both start at 1, so a bare number does not say which row it means.
+  /// Personal deliveries therefore carry this prefix in their app-side `id`
+  /// (and in what the rider sees), and every lookup or update by id is routed
+  /// to exactly one table. A bare id is always a `delivery.del_id`, which is
+  /// also what push notifications send.
+  static const personalDeliveryIdPrefix = 'PD-';
+
+  static String personalDeliveryAppId(Object pdId) =>
+      '$personalDeliveryIdPrefix$pdId';
+
+  /// Splits an app-side delivery id into its table and primary-key value.
+  static ({bool isPersonal, String key}) parseDeliveryId(String deliveryId) {
+    final trimmed = deliveryId.trim();
+    if (trimmed.toUpperCase().startsWith(personalDeliveryIdPrefix)) {
+      return (
+        isPersonal: true,
+        key: trimmed.substring(personalDeliveryIdPrefix.length).trim(),
+      );
+    }
+    return (isPersonal: false, key: trimmed);
+  }
 
   Future<String?> _currentRiderNic() async {
     final user = await currentUserOrRestored();
@@ -696,7 +742,9 @@ class SupabaseService {
       try {
         var query = _client.from('personal_delivery').select();
         if (uid != null && nic != null) {
-          query = query.or('assigned_rider_user_id.eq.$uid,assigned_rider_nic.eq.$nic');
+          query = query.or(
+            'assigned_rider_user_id.eq.$uid,assigned_rider_nic.eq.$nic',
+          );
         } else if (uid != null) {
           query = query.eq('assigned_rider_user_id', uid);
         } else if (nic != null) {
@@ -722,7 +770,9 @@ class SupabaseService {
       if (pdRows != null) {
         for (final row in pdRows) {
           if (row is! Map) continue;
-          final normalized = _normalizePersonalDelivery(Map<String, dynamic>.from(row));
+          final normalized = _normalizePersonalDelivery(
+            Map<String, dynamic>.from(row),
+          );
           if (status != null && normalized['status'] != status) continue;
           deliveries.add(normalized);
         }
@@ -765,16 +815,274 @@ class SupabaseService {
       }
     }
 
+    await _attachRelatedDetails(deliveries);
     deliveries.sort(_compareDeliveriesNewestFirst);
     return deliveries;
+  }
+
+  // Related details
+  //
+  // A delivery row holds little beyond addresses and a status. Who it is for,
+  // who sent it, how far it goes and what it costs live in related tables:
+  //
+  //   delivery (source_type 'atr', source_id) -> atr -> department -> company
+  //   personal_delivery.cust_email            -> customer
+  //
+  // Those rows are fetched in batches (one query per table, not per delivery)
+  // and copied onto the keys the screens read. A value already on the
+  // delivery is never overwritten. A lookup that fails, for example once row
+  // level security hides a table from riders, leaves those fields empty
+  // instead of failing the whole delivery list.
+
+  static const _atrTable = 'atr';
+  static const _customerTable = 'customer';
+  static const _departmentTable = 'department';
+  static const _companyTable = 'company';
+
+  /// Never `customer.*`: that table also stores customer passwords.
+  static const _customerColumns =
+      'customer_id,cust_name,cust_email,cust_phoneno,cust_address';
+
+  Future<void> _attachRelatedDetails(
+    List<Map<String, dynamic>> deliveries,
+  ) async {
+    if (deliveries.isEmpty) return;
+    await Future.wait([
+      _attachAtrDetails([
+        for (final d in deliveries)
+          if (d['is_personal_delivery'] != true) d,
+      ]),
+      _attachCustomerDetails([
+        for (final d in deliveries)
+          if (d['is_personal_delivery'] == true) d,
+      ]),
+    ]);
+  }
+
+  Future<void> _attachAtrDetails(List<Map<String, dynamic>> deliveries) async {
+    final atrIds = [
+      for (final d in deliveries)
+        if (d['source_type']?.toString().trim().toLowerCase() == 'atr')
+          ?_rowText(d, const ['source_id']),
+    ];
+    final atrById = _indexRows(
+      await _selectWhereIn(_atrTable, 'atr_id', atrIds),
+      'atr_id',
+    );
+    if (atrById.isEmpty) return;
+
+    final departmentById = _indexRows(
+      await _selectWhereIn(_departmentTable, 'dep_id', [
+        for (final atr in atrById.values) ?_rowText(atr, const ['dep_id']),
+      ], columns: 'dep_id,dep_name,comp_id'),
+      'dep_id',
+    );
+    final companyById = _indexRows(
+      await _selectWhereIn(_companyTable, 'comp_id', [
+        for (final dep in departmentById.values)
+          ?_rowText(dep, const ['comp_id']),
+      ], columns: 'comp_id,comp_name,comp_phoneno'),
+      'comp_id',
+    );
+    final customerById = _indexRows(
+      await _selectWhereIn(_customerTable, 'customer_id', [
+        for (final atr in atrById.values)
+          ?_rowText(atr, const ['customer_id', 'cust_id']),
+      ], columns: _customerColumns),
+      'customer_id',
+    );
+
+    for (final delivery in deliveries) {
+      final atr = atrById[_rowText(delivery, const ['source_id'])];
+      if (atr == null) continue;
+      final department = departmentById[_rowText(atr, const ['dep_id'])];
+      final company = department == null
+          ? null
+          : companyById[_rowText(department, const ['comp_id'])];
+      final customer =
+          customerById[_rowText(atr, const ['customer_id', 'cust_id'])];
+
+      _applyAtrDetails(delivery, atr, department, company, customer);
+    }
+  }
+
+  void _applyAtrDetails(
+    Map<String, dynamic> delivery,
+    Map<String, dynamic> atr,
+    Map<String, dynamic>? department,
+    Map<String, dynamic>? company,
+    Map<String, dynamic>? customer,
+  ) {
+    void fill(String key, String? value) {
+      if (value == null || _rowText(delivery, [key]) != null) return;
+      delivery[key] = value;
+    }
+
+    delivery['atr'] = atr;
+
+    // The ATR number is the reference people quote, so it heads the card
+    // instead of the bare del_id. The delivery's real id is unchanged.
+    final atrNumber = _rowText(atr, const ['atr_number']);
+    if (atrNumber != null) delivery['tracking_code'] = atrNumber;
+
+    final passenger = _rowText(atr, const ['principal_passenger_name']);
+    final designation = _rowText(atr, const [
+      'principal_passenger_designation',
+    ]);
+    fill(
+      'recipient_name',
+      passenger == null || designation == null
+          ? passenger
+          : '$passenger ($designation)',
+    );
+    fill(
+      'recipient_phone',
+      _rowText(atr, const [
+        'principal_passenger_phone',
+        'passenger_phone',
+        'contact_phone',
+        'contact_number',
+      ]),
+    );
+
+    fill(
+      'sender_name',
+      _rowText(customer ?? const {}, const ['cust_name']) ??
+          _joinPresent([
+            _rowText(department ?? const {}, const ['dep_name']),
+            _rowText(company ?? const {}, const ['comp_name']),
+          ]),
+    );
+    fill(
+      'sender_phone',
+      _rowText(customer ?? const {}, const ['cust_phoneno']) ??
+          _rowText(company ?? const {}, const ['comp_phoneno']),
+    );
+
+    final vehicle = _rowText(atr, const ['vehicle_type']);
+    fill(
+      'package_description',
+      _joinPresent([
+        _rowText(atr, const ['purpose_of_travel']),
+        vehicle,
+      ]),
+    );
+    fill('vehicle_type', vehicle);
+
+    // Actual figures replace estimates once the trip is done; 0 means the
+    // actual has not been recorded yet.
+    fill(
+      'distance',
+      _positiveNumberText(atr, const ['actual_distance', 'estimated_distance']),
+    );
+    fill(
+      'price',
+      _positiveNumberText(atr, const ['actual_cost', 'estimated_cost']),
+    );
+
+    final date = _rowText(atr, const ['required_date']);
+    final time = _rowText(atr, const ['required_time']);
+    if (date != null) {
+      fill('scheduled_at', time == null ? date : '${date}T$time');
+    }
+  }
+
+  /// Personal deliveries name their customer by email; the customer row has
+  /// the sender's name and phone number.
+  Future<void> _attachCustomerDetails(
+    List<Map<String, dynamic>> deliveries,
+  ) async {
+    final emails = [
+      for (final d in deliveries) ?_rowText(d, const ['cust_email']),
+    ];
+    final rows = await _selectWhereIn(
+      _customerTable,
+      'cust_email',
+      emails,
+      columns: _customerColumns,
+    );
+    if (rows.isEmpty) return;
+
+    final customerByEmail = {
+      for (final row in rows)
+        if (_rowText(row, const ['cust_email']) case final email?)
+          email.toLowerCase(): row,
+    };
+
+    for (final delivery in deliveries) {
+      final email = _rowText(delivery, const ['cust_email'])?.toLowerCase();
+      final customer = customerByEmail[email];
+      if (customer == null) continue;
+
+      for (final (key, column) in const [
+        ('sender_name', 'cust_name'),
+        ('sender_phone', 'cust_phoneno'),
+      ]) {
+        final value = _rowText(customer, [column]);
+        if (value != null && _rowText(delivery, [key]) == null) {
+          delivery[key] = value;
+        }
+      }
+    }
+  }
+
+  /// Rows of [table] whose [column] is one of [values]. Returns nothing on
+  /// any error; see the note above [_attachRelatedDetails].
+  Future<List<Map<String, dynamic>>> _selectWhereIn(
+    String table,
+    String column,
+    Iterable<String> values, {
+    String columns = '*',
+  }) async {
+    final unique = values.where((v) => v.isNotEmpty).toSet().toList();
+    if (unique.isEmpty) return const [];
+
+    try {
+      final List<dynamic> rows = await _client
+          .from(table)
+          .select(columns)
+          .inFilter(column, unique);
+      return [
+        for (final row in rows)
+          if (row is Map) Map<String, dynamic>.from(row),
+      ];
+    } catch (error) {
+      debugPrint('Could not load $table details: $error');
+      return const [];
+    }
+  }
+
+  Map<String, Map<String, dynamic>> _indexRows(
+    List<Map<String, dynamic>> rows,
+    String key,
+  ) {
+    return {
+      for (final row in rows) ?_rowText(row, [key]): row,
+    };
+  }
+
+  String? _joinPresent(List<String?> parts) {
+    final present = parts.whereType<String>().toList();
+    return present.isEmpty ? null : present.join(' · ');
+  }
+
+  String? _positiveNumberText(Map<String, dynamic> row, List<String> keys) {
+    for (final key in keys) {
+      final text = _rowText(row, [key]);
+      if (text == null) continue;
+      final number = num.tryParse(text);
+      if (number == null || number > 0) return text;
+    }
+    return null;
   }
 
   /// Maps `personal_delivery` columns onto the keys the screens read.
   Map<String, dynamic> _normalizePersonalDelivery(Map<String, dynamic> row) {
     final pd = Map<String, dynamic>.from(row);
     final pdId = row['pd_id']?.toString() ?? '';
-    pd['id'] = pdId;
-    pd['tracking_code'] = 'PD-$pdId';
+    // Prefixed so it can never be mistaken for a delivery.del_id.
+    pd['id'] = personalDeliveryAppId(pdId);
+    pd['tracking_code'] = personalDeliveryAppId(pdId);
     pd['parcel_id'] = pdId;
     pd['is_personal_delivery'] = true;
 
@@ -795,30 +1103,54 @@ class SupabaseService {
     }
     pd['status'] = normalizedStatus;
 
-    pd['pickup_address'] = row['pickup_address'] ?? 'Pickup location';
+    // Only real values are copied. Placeholders such as "Recipient" read like
+    // data and hid the fact that a column was empty; the screens already show
+    // "Not set" for anything missing.
+    void copy(String target, List<String> sources) {
+      final value = _rowText(row, sources);
+      if (value != null) pd[target] = value;
+    }
+
+    copy('pickup_address', const ['pickup_address', 'pick_location']);
     if (row['pickup_lat'] != null) pd['pickup_latitude'] = row['pickup_lat'];
     if (row['pickup_lng'] != null) pd['pickup_longitude'] = row['pickup_lng'];
 
-    pd['delivery_address'] = row['drop_address'] ?? 'Drop-off location';
+    copy('delivery_address', const [
+      'drop_address',
+      'delivery_address',
+      'drop_location',
+    ]);
     if (row['drop_lat'] != null) pd['delivery_latitude'] = row['drop_lat'];
     if (row['drop_lng'] != null) pd['delivery_longitude'] = row['drop_lng'];
 
-    pd['recipient_name'] = row['receiver_name'] ?? 'Recipient';
-    pd['recipient_phone'] = row['receiver_phone'] ?? '';
-    pd['sender_name'] = row['sender_name'] ?? 'Sender';
-    pd['sender_phone'] = row['sender_phone'] ?? '';
+    copy('recipient_name', const ['receiver_name', 'recipient_name']);
+    copy('recipient_phone', const ['receiver_phone', 'recipient_phone']);
+    copy('sender_name', const ['sender_name', 'customer_name']);
+    copy('sender_phone', const ['sender_phone', 'customer_phone']);
 
-    final itemType = row['item_type'];
-    final itemDesc = row['item_description'];
-    if (itemType != null && itemDesc != null && itemDesc.toString().isNotEmpty) {
+    final itemType = _rowText(row, const ['item_type']);
+    final itemDesc = _rowText(row, const ['item_description']);
+    if (itemType != null && itemDesc != null) {
       pd['package_description'] = '$itemType — $itemDesc';
-    } else {
-      pd['package_description'] = itemType ?? itemDesc ?? 'Personal parcel';
+    } else if (itemType != null || itemDesc != null) {
+      pd['package_description'] = itemType ?? itemDesc;
     }
 
-    if (row['item_weight'] != null) {
-      pd['price'] = '${row['item_weight']} kg';
-    }
+    // item_weight is the parcel's weight. It used to be written into 'price',
+    // so the Price line showed something like "2 kg".
+    final weight = _rowText(row, const ['item_weight', 'weight']);
+    if (weight != null) pd['weight'] = weight;
+    pd.remove('price');
+    copy('price', const [
+      'price',
+      'delivery_fee',
+      'delivery_charge',
+      'total_amount',
+      'total_cost',
+      'estimated_cost',
+      'amount',
+    ]);
+    copy('distance', const ['distance', 'distance_km', 'estimated_distance']);
     pd['created_at'] = row['created_at'];
 
     return pd;
@@ -892,127 +1224,83 @@ class SupabaseService {
         'No trip is assigned to you yet, so a delivery cannot be created.',
       );
     }
+    // Newest trip first, and a trip that is still running before one that is
+    // already finished.
+    bool isClosed(Map<String, dynamic> trip) {
+      final status = '${trip['trip_status'] ?? ''}'.toLowerCase();
+      return status == 'completed' || status == 'cancelled';
+    }
+
     trips.sort((a, b) {
+      final closed = (isClosed(a) ? 1 : 0).compareTo(isClosed(b) ? 1 : 0);
+      if (closed != 0) return closed;
       final aId = int.tryParse('${a['trip_id']}') ?? 0;
       final bId = int.tryParse('${b['trip_id']}') ?? 0;
       return bId.compareTo(aId);
     });
 
-    final delivery = <String, dynamic>{
+    // The detail columns come from docs/rider-app-fixes.sql. Until that has
+    // run, any the table lacks are dropped one by one and the rest still saves.
+    var delivery = <String, dynamic>{
       'trip_id': trips.first['trip_id'],
       'pick_location': pickupAddress,
       'drop_location': deliveryAddress,
       'delivery_status': 'pending',
+      'recipient_name': ?recipientName,
+      'recipient_phone': ?recipientPhone,
+      'package_description': ?packageDescription,
+      'distance_km': distance,
+      'price': price,
+      'pickup_lat': ?pickupLatitude,
+      'pickup_lng': ?pickupLongitude,
+      'drop_lat': ?deliveryLatitude,
+      'drop_lng': ?deliveryLongitude,
     };
 
-    final dynamic inserted;
-    try {
-      inserted = await _client
-          .from(deliveryTable)
-          .insert(delivery)
-          .select()
-          .single();
-    } catch (error) {
-      if (_isMissingTable(error, deliveryTable)) {
-        throw Exception(
-          'Delivery setup is incomplete. Create the delivery table in Supabase first.',
-        );
+    dynamic inserted;
+    while (true) {
+      try {
+        inserted = await _client
+            .from(deliveryTable)
+            .insert(delivery)
+            .select()
+            .single();
+        break;
+      } catch (error) {
+        if (_isMissingTable(error, deliveryTable)) {
+          throw Exception(
+            'Delivery setup is incomplete. Create the delivery table in Supabase first.',
+          );
+        }
+        final next = _withoutMissingColumn(delivery, error);
+        if (next == null) rethrow;
+        delivery = next;
       }
-      rethrow;
     }
 
     return _normalizeDelivery(Map<String, dynamic>.from(inserted));
   }
 
+  /// Writes [status] (one of the app's lowercase keys) to the one table that
+  /// [deliveryId] belongs to; see [parseDeliveryId].
+  ///
+  /// Throws when the row was not updated, so the UI never reports a status
+  /// change the database did not accept. Row level security turns a refused
+  /// update into "0 rows" rather than an error, so the updated row is selected
+  /// back to tell the two apart.
   Future<void> updateDeliveryStatus(String deliveryId, String status) async {
-    final numericId = int.tryParse(deliveryId.replaceAll(RegExp(r'[^0-9]'), ''));
-
-    // Map status into standard casing
-    String pdStatus = status;
-    if (status == 'accepted') {
-      pdStatus = 'Accepted';
-    } else if (status == 'picked_up') {
-      pdStatus = 'In Transit';
-    } else if (status == 'in_transit') {
-      pdStatus = 'In Transit';
-    } else if (status == 'completed') {
-      pdStatus = 'Completed'; // 'Completed' matches Web Admin and Customer dashboards
-    } else if (status == 'cancelled') {
-      pdStatus = 'Cancelled';
+    final ref = parseDeliveryId(deliveryId);
+    if (ref.key.isEmpty) {
+      throw Exception('Delivery "$deliveryId" has no id.');
     }
 
-    // 1. If it's a personal delivery (e.g. numeric ID or PD-X)
-    if (numericId != null) {
-      try {
-        await _client
-            .from('personal_delivery')
-            .update({'status': pdStatus})
-            .eq('pd_id', numericId);
-      } catch (e) {
-        debugPrint('Could not update personal_delivery status: $e');
-      }
+    if (ref.isPersonal) {
+      await _updatePersonalDeliveryStatus(ref.key, status);
+    } else {
+      await _updateLegacyDeliveryStatus(ref.key, status);
     }
 
-    // 2. Also attempt update on legacy delivery table, syncing ATR and Trip
-    try {
-      final dynamic updated = await _client
-          .from(deliveryTable)
-          .update({'delivery_status': status})
-          .eq('del_id', numericId ?? deliveryId)
-          .select()
-          .maybeSingle();
-
-      if (updated is Map) {
-        final row = Map<String, dynamic>.from(updated);
-        final sourceType = row['source_type']?.toString().toLowerCase();
-        final sourceId = row['source_id'];
-        final tripId = row['trip_id'];
-
-        // If this delivery was created for an ATR request, keep ATR status in sync!
-        if (sourceType == 'atr' && sourceId != null) {
-          String atrStatus = 'Assigned';
-          if (status == 'accepted') {
-            atrStatus = 'Accepted';
-          } else if (status == 'picked_up' || status == 'in_transit') {
-            atrStatus = 'In Transit';
-          } else if (status == 'completed') {
-            atrStatus = 'Completed';
-          } else if (status == 'cancelled') {
-            atrStatus = 'Cancelled';
-          }
-
-          try {
-            await _client
-                .from('atr')
-                .update({'status': atrStatus})
-                .eq('atr_id', sourceId);
-          } catch (atrErr) {
-            debugPrint('Could not update atr status: $atrErr');
-          }
-        }
-
-        // If this delivery belongs to a trip, keep trip status in sync!
-        if (tripId != null) {
-          String tripStatus = status == 'completed'
-              ? 'completed'
-              : (status == 'cancelled' ? 'cancelled' : 'in_progress');
-          try {
-            await _client
-                .from(tripTable)
-                .update({'trip_status': tripStatus})
-                .eq('trip_id', tripId);
-          } catch (tripErr) {
-            debugPrint('Could not update trip status: $tripErr');
-          }
-        }
-      }
-    } catch (error) {
-      if (!_isMissingTable(error, deliveryTable)) {
-        debugPrint('Could not update delivery table: $error');
-      }
-    }
-
-    // 3. When delivery is completed or cancelled, reset rider availability to Available
+    // When delivery is completed or cancelled, reset rider availability to Available
     if (status == 'completed' || status == 'cancelled') {
       try {
         final user = await currentUserOrRestored();
@@ -1028,41 +1316,244 @@ class SupabaseService {
     }
   }
 
+  Future<void> _updatePersonalDeliveryStatus(String pdId, String status) async {
+    // Casing used by the web admin and customer dashboards.
+    String pdStatus = status;
+    if (status == 'accepted') {
+      pdStatus = 'Accepted';
+    } else if (status == 'picked_up') {
+      pdStatus = 'Picked Up';
+    } else if (status == 'in_transit') {
+      pdStatus = 'In Transit';
+    } else if (status == 'completed') {
+      pdStatus = 'Completed';
+    } else if (status == 'cancelled') {
+      pdStatus = 'Cancelled';
+    }
+
+    final List<dynamic> updated;
+    try {
+      updated = await _client
+          .from(personalDeliveryTable)
+          .update({'status': pdStatus})
+          .eq('pd_id', pdId)
+          .select('pd_id');
+    } catch (error) {
+      if (_isMissingTable(error, personalDeliveryTable)) {
+        throw Exception(
+          'Delivery setup is incomplete: the personal_delivery table is missing in Supabase.',
+        );
+      }
+      rethrow;
+    }
+
+    if (updated.isEmpty) {
+      throw Exception(
+        'Delivery ${personalDeliveryAppId(pdId)} was not updated. It may have '
+        'been reassigned, or your account is not allowed to change it.',
+      );
+    }
+  }
+
+  Future<void> _updateLegacyDeliveryStatus(String delId, String status) async {
+    final dynamic updated;
+    try {
+      updated = await _client
+          .from(deliveryTable)
+          .update({'delivery_status': status})
+          .eq('del_id', delId)
+          .select()
+          .maybeSingle();
+    } catch (error) {
+      if (_isMissingTable(error, deliveryTable)) {
+        throw Exception(
+          'Delivery setup is incomplete: the delivery table is missing in Supabase.',
+        );
+      }
+      rethrow;
+    }
+
+    if (updated is! Map) {
+      throw Exception(
+        'Delivery $delId was not updated. It may have been reassigned, or '
+        'your account is not allowed to change it.',
+      );
+    }
+
+    // The delivery itself is saved; keeping the linked ATR request and trip
+    // in step is best effort and must not undo that.
+    final row = Map<String, dynamic>.from(updated);
+    final sourceType = row['source_type']?.toString().toLowerCase();
+    final sourceId = row['source_id'];
+    final tripId = row['trip_id'];
+
+    // If this delivery was created for an ATR request, keep ATR status in sync.
+    if (sourceType == 'atr' && sourceId != null) {
+      String atrStatus = 'Assigned';
+      if (status == 'accepted') {
+        atrStatus = 'Accepted';
+      } else if (status == 'picked_up' || status == 'in_transit') {
+        atrStatus = 'In Transit';
+      } else if (status == 'completed') {
+        atrStatus = 'Completed';
+      } else if (status == 'cancelled') {
+        atrStatus = 'Cancelled';
+      }
+
+      try {
+        await _client
+            .from('atr')
+            .update({'status': atrStatus})
+            .eq('atr_id', sourceId);
+      } catch (atrErr) {
+        debugPrint('Could not update atr status: $atrErr');
+      }
+    }
+
+    // If this delivery belongs to a trip, keep trip status in sync.
+    if (tripId != null) {
+      final tripStatus = status == 'completed'
+          ? 'completed'
+          : (status == 'cancelled' ? 'cancelled' : 'in_progress');
+      try {
+        await _client
+            .from(tripTable)
+            .update({'trip_status': tripStatus})
+            .eq('trip_id', tripId);
+      } catch (tripErr) {
+        debugPrint('Could not update trip status: $tripErr');
+      }
+    }
+  }
+
   Future<void> cancelDelivery(String deliveryId) async {
     await updateDeliveryStatus(deliveryId, 'cancelled');
   }
 
-  Future<Map<String, dynamic>?> getDeliveryById(String deliveryId) async {
-    // 1. Try personal_delivery first if numeric
-    final numericId = int.tryParse(deliveryId.replaceAll(RegExp(r'[^0-9]'), ''));
-    if (numericId != null) {
-      try {
-        final row = await _client
-            .from('personal_delivery')
-            .select()
-            .eq('pd_id', numericId)
-            .maybeSingle();
-        if (row != null) {
-          return _normalizePersonalDelivery(Map<String, dynamic>.from(row));
-        }
-      } catch (_) {}
+  /// Hands [deliveryId] back to dispatch: it is unassigned from this rider and
+  /// set back to pending so it can go to someone else. Unlike [cancelDelivery]
+  /// the customer's order stays alive.
+  ///
+  /// Uses the `rider_release_delivery` database function
+  /// (docs/rider-app-fixes.sql), which may unassign a row the rider then no
+  /// longer has access to. Without it, falls back to a direct update, which
+  /// only works while row level security is off.
+  Future<void> releaseDelivery(String deliveryId) async {
+    final ref = parseDeliveryId(deliveryId);
+    if (ref.key.isEmpty) throw Exception('Delivery "$deliveryId" has no id.');
+
+    try {
+      await _client.rpc(
+        'rider_release_delivery',
+        params: {'p_delivery_id': deliveryId.trim()},
+      );
+    } on PostgrestException catch (error) {
+      if (!_isMissingFunction(error)) rethrow;
+      await _releaseDeliveryDirectly(ref);
     }
 
-    // 2. Try legacy delivery table
-    final dynamic response;
     try {
-      response = await _client
-          .from(deliveryTable)
+      final user = await currentUserOrRestored();
+      if (user != null) {
+        await updateRiderAvailability(
+          riderId: user.id,
+          availability: RiderAvailability.available,
+        );
+      }
+    } catch (availErr) {
+      debugPrint('Could not reset rider availability: $availErr');
+    }
+  }
+
+  Future<void> _releaseDeliveryDirectly(
+    ({bool isPersonal, String key}) ref,
+  ) async {
+    final table = ref.isPersonal ? personalDeliveryTable : deliveryTable;
+    var payload = ref.isPersonal
+        ? <String, dynamic>{
+            'status': 'Pending',
+            'assigned_rider_user_id': null,
+            'assigned_rider_nic': null,
+          }
+        : <String, dynamic>{'delivery_status': 'pending', 'trip_id': null};
+
+    List<dynamic> updated;
+    while (true) {
+      try {
+        updated = await _client
+            .from(table)
+            .update(payload)
+            .eq(ref.isPersonal ? 'pd_id' : 'del_id', ref.key)
+            .select();
+        break;
+      } catch (error) {
+        final next = _withoutMissingColumn(payload, error);
+        if (next == null || next.isEmpty) {
+          throw Exception(
+            'Could not hand the delivery back. Run docs/rider-app-fixes.sql '
+            'in Supabase, then try again.',
+          );
+        }
+        payload = next;
+      }
+    }
+    if (updated.isEmpty) {
+      throw Exception(
+        'Could not hand the delivery back. Run docs/rider-app-fixes.sql in '
+        'Supabase, then try again.',
+      );
+    }
+
+    // Keep a linked ATR request in step, best effort.
+    final row = updated.first;
+    if (!ref.isPersonal && row is Map) {
+      final sourceType = row['source_type']?.toString().toLowerCase();
+      final sourceId = row['source_id'];
+      if (sourceType == 'atr' && sourceId != null) {
+        try {
+          await _client
+              .from('atr')
+              .update({'status': 'Pending'})
+              .eq('atr_id', sourceId);
+        } catch (atrErr) {
+          debugPrint('Could not update atr status: $atrErr');
+        }
+      }
+    }
+  }
+
+  bool _isMissingFunction(PostgrestException error) {
+    return error.code == 'PGRST202' ||
+        error.message.toLowerCase().contains('could not find the function');
+  }
+
+  /// Fetches one delivery from the table [deliveryId] belongs to; see
+  /// [parseDeliveryId]. Returns null when there is no such row.
+  Future<Map<String, dynamic>?> getDeliveryById(String deliveryId) async {
+    final ref = parseDeliveryId(deliveryId);
+    if (ref.key.isEmpty) return null;
+
+    final table = ref.isPersonal ? personalDeliveryTable : deliveryTable;
+    final Map<String, dynamic>? row;
+    try {
+      row = await _client
+          .from(table)
           .select()
-          .eq('del_id', deliveryId)
+          .eq(ref.isPersonal ? 'pd_id' : 'del_id', ref.key)
           .maybeSingle();
     } catch (error) {
-      if (_isMissingTable(error, deliveryTable)) return null;
+      if (_isMissingTable(error, table)) return null;
       rethrow;
     }
+    if (row == null) return null;
 
-    if (response == null) return null;
-    return _normalizeDelivery(Map<String, dynamic>.from(response));
+    final delivery = ref.isPersonal
+        ? _normalizePersonalDelivery(Map<String, dynamic>.from(row))
+        : _normalizeDelivery(Map<String, dynamic>.from(row));
+    // Same enrichment as the list, or opening a delivery would blank the
+    // recipient, sender and price it showed a moment ago.
+    await _attachRelatedDetails([delivery]);
+    return delivery;
   }
 
   Future<void> updateRiderLiveLocation({
@@ -1073,7 +1564,10 @@ class SupabaseService {
     required double speed,
     required double heading,
   }) async {
-    final now = DateTime.now().toIso8601String();
+    // UTC with an explicit offset. A bare local time is read by Postgres as
+    // UTC, which put every fix 5.5 hours in the future for Sri Lanka and broke
+    // "last seen" and staleness checks on the customer side.
+    final now = DateTime.now().toUtc().toIso8601String();
     final location = <String, dynamic>{
       'rider_id': riderId,
       'latitude': latitude,
@@ -1085,27 +1579,62 @@ class SupabaseService {
       'updated_at': now,
     };
 
-    await _client.from('rider_locations').upsert({
-      'id': riderId,
-      ...location,
-    }, onConflict: 'id');
+    await _runAllLocationWrites([
+      () => _upsertRiderLocationRow(riderId, location),
+      () => _updateRiderByCandidates(
+        _riderLookupCandidates(riderId, email: currentUser?.email),
+        {
+          'firebase_uid': riderId,
+          'live_location': location,
+          'is_tracking': true,
+          'last_location_at': now,
+        },
+        insertIfMissing: false,
+      ),
+      () => _updateLiveDeliveryLocations(riderId, location, now),
+    ]);
+  }
 
-    await _updateRiderByCandidates(
-      _riderLookupCandidates(riderId, email: currentUser?.email),
-      {
-        'firebase_uid': riderId,
-        'live_location': location,
-        'is_tracking': true,
-        'last_location_at': now,
-      },
-      insertIfMissing: false,
-    );
+  static const riderLocationsTable = 'rider_locations';
 
-    await _updateLiveDeliveryLocations(riderId, location, now);
+  /// Runs every write even when an earlier one fails, then reports the first
+  /// failure. These used to run in sequence, so one failing write (the
+  /// missing rider_locations table) stopped the rider row and the delivery
+  /// rows from ever receiving the position customers track.
+  Future<void> _runAllLocationWrites(
+    List<Future<void> Function()> writes,
+  ) async {
+    Object? firstError;
+    for (final write in writes) {
+      try {
+        await write();
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
+    final error = firstError;
+    if (error != null) throw error;
+  }
+
+  /// `rider_locations` is optional: this project does not have the table.
+  /// docs/supabase-migration.sql creates it, if wanted.
+  Future<void> _upsertRiderLocationRow(
+    String riderId,
+    Map<String, dynamic> data,
+  ) async {
+    try {
+      await _client.from(riderLocationsTable).upsert({
+        'id': riderId,
+        ...data,
+      }, onConflict: 'id');
+    } catch (error) {
+      if (_isMissingTable(error, riderLocationsTable)) return;
+      rethrow;
+    }
   }
 
   Future<void> markRiderLocationOffline(String riderId) async {
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
     final offlineData = {
       'rider_id': riderId,
       'is_online': false,
@@ -1113,18 +1642,19 @@ class SupabaseService {
       'updated_at': now,
     };
 
-    await _client.from('rider_locations').upsert({
-      'id': riderId,
-      ...offlineData,
-    }, onConflict: 'id');
-
-    await _updateRiderByCandidates(
-      _riderLookupCandidates(riderId, email: currentUser?.email),
-      {'firebase_uid': riderId, 'is_tracking': false, 'last_location_at': now},
-      insertIfMissing: false,
-    );
-
-    await _updateLiveDeliveryLocations(riderId, {'is_online': false}, now);
+    await _runAllLocationWrites([
+      () => _upsertRiderLocationRow(riderId, offlineData),
+      () => _updateRiderByCandidates(
+        _riderLookupCandidates(riderId, email: currentUser?.email),
+        {
+          'firebase_uid': riderId,
+          'is_tracking': false,
+          'last_location_at': now,
+        },
+        insertIfMissing: false,
+      ),
+      () => _updateLiveDeliveryLocations(riderId, {'is_online': false}, now),
+    ]);
   }
 
   // Statistics
@@ -1155,21 +1685,54 @@ class SupabaseService {
             'last_location_at': updatedAt,
           })
           .eq('assigned_rider_user_id', riderId)
-          .inFilter('status', ['Assigned', 'Accepted', 'Picked Up', 'In Transit']);
+          .inFilter('status', [
+            'Assigned',
+            'Accepted',
+            'Picked Up',
+            'In Transit',
+          ]);
     } catch (_) {
       // Column may not exist on some deployments, ignore gracefully
     }
 
-    // 2. Also update delivery table if it has location columns
+    // 2. Legacy deliveries have no rider column; they reach the rider through
+    //    trip.rider_nic, so the open deliveries on this rider's trips get the
+    //    fix. The columns come from docs/rider-app-fixes.sql.
     try {
+      final tripIds = await _openTripIdsForLocation();
+      if (tripIds.isEmpty) return;
       await _client
           .from(deliveryTable)
           .update({
-            'rider_live_location': location,
-            'rider_location_updated_at': updatedAt,
+            'rider_lat': lat,
+            'rider_lng': lng,
+            'last_location_at': updatedAt,
           })
-          .eq('rider_id', riderId);
-    } catch (_) {}
+          .inFilter('trip_id', tripIds)
+          .not('delivery_status', 'in', '(completed,cancelled)');
+    } catch (_) {
+      // Columns not added yet; rider_locations still carries the fix.
+    }
+  }
+
+  List<dynamic> _locationTripIds = const [];
+  DateTime? _locationTripIdsAt;
+
+  /// This rider's trip ids, refreshed every two minutes rather than on every
+  /// GPS fix.
+  Future<List<dynamic>> _openTripIdsForLocation() async {
+    final fetchedAt = _locationTripIdsAt;
+    if (fetchedAt != null &&
+        DateTime.now().difference(fetchedAt) < const Duration(minutes: 2)) {
+      return _locationTripIds;
+    }
+    final trips = await getAssignedTrips();
+    _locationTripIds = [
+      for (final trip in trips)
+        if (trip['trip_id'] != null) trip['trip_id'],
+    ];
+    _locationTripIdsAt = DateTime.now();
+    return _locationTripIds;
   }
 
   Map<String, dynamic>? _withoutMissingColumn(
@@ -1291,7 +1854,7 @@ class SupabaseService {
         final response = await _client
             .from(riderTable)
             .select()
-            .eq(candidate.key, candidate.value)
+            .whereRiderCandidate(candidate, claimantId: currentUser?.id)
             .limit(10);
 
         final profile = _bestRiderProfile(response);
@@ -1376,7 +1939,7 @@ class SupabaseService {
           final updatedRows = await _client
               .from(riderTable)
               .update(payload)
-              .eq(candidate.key, candidate.value)
+              .whereRiderCandidate(candidate, claimantId: currentUser?.id)
               .select();
           if (updatedRows.isNotEmpty) return true;
           break;
@@ -1413,7 +1976,7 @@ class SupabaseService {
           final updatedRows = await _client
               .from(riderTable)
               .update(payload)
-              .eq(candidate.key, candidate.value)
+              .whereRiderCandidate(candidate, claimantId: currentUser?.id)
               .select();
           final updatedProfile = _bestRiderProfile(updatedRows);
           if (updatedProfile != null) return updatedProfile;
@@ -1429,31 +1992,6 @@ class SupabaseService {
     }
 
     return null;
-  }
-
-  Future<Map<String, dynamic>?> _updateBestExistingRiderProfile(
-    Map<String, dynamic> data,
-  ) async {
-    try {
-      final rows = await _client.from(riderTable).select().limit(25);
-      final profile = _bestRiderProfile(rows);
-      final key = _stableKeyFromExistingProfile(profile);
-      if (key == null) return null;
-
-      return _updateExistingRiderByCandidates([key], data);
-    } catch (error) {
-      if (_isMissingTable(error, riderTable)) return null;
-      rethrow;
-    }
-  }
-
-  MapEntry<String, String>? _stableKeyFromExistingProfile(
-    Map<String, dynamic>? profile,
-  ) {
-    if (profile == null) return null;
-    return _candidateFromValue('user_id', profile['user_id']) ??
-        _candidateFromValue('email', profile['email']) ??
-        _candidateFromValue('NIC', profile['NIC']);
   }
 
   int _compareDeliveriesNewestFirst(
@@ -1526,9 +2064,23 @@ class SupabaseService {
     var payload = _riderPayloadForSchema(data);
     while (true) {
       try {
-        await _client.from(riderTable).update(payload).eq(column, trimmed);
+        final updated = await _client
+            .from(riderTable)
+            .update(payload)
+            .whereRiderCandidate(
+              MapEntry(column, trimmed),
+              claimantId: currentUser?.id,
+            )
+            .select();
+        if (updated.isEmpty) {
+          throw Exception(
+            'This $column is already registered to another rider account. '
+            'Contact your branch if this is your $column.',
+          );
+        }
         return;
       } catch (error) {
+        if (error is! PostgrestException) rethrow;
         final nextPayload = _withoutMissingColumn(payload, error);
         if (nextPayload == null || nextPayload.isEmpty) rethrow;
         payload = nextPayload;
@@ -1675,5 +2227,42 @@ class SupabaseService {
     if (lower.endsWith('.png')) return 'image/png';
     if (lower.endsWith('.webp')) return 'image/webp';
     return 'image/jpeg';
+  }
+}
+
+/// Applies one rider lookup candidate as a filter.
+///
+/// Emails are matched without regard to case: a rider row saved as
+/// "Name@Gmail.com" must still be found for a login of "name@gmail.com",
+/// otherwise the app cannot load the profile or save availability. Other
+/// columns (user_id, NIC) are matched exactly.
+extension _RiderCandidateFilter<T> on PostgrestFilterBuilder<T> {
+  /// Matches rider rows on [candidate]. With a [claimantId], a match by email
+  /// or NIC only counts on a row that is unclaimed or already this login's:
+  /// otherwise anyone who typed another rider's NIC at registration took over
+  /// that rider's row.
+  PostgrestFilterBuilder<T> whereRiderCandidate(
+    MapEntry<String, String> candidate, {
+    String? claimantId,
+  }) {
+    final value = candidate.value;
+    PostgrestFilterBuilder<T> query;
+    // '*' and '%' are wildcards in a PostgREST pattern; an address holding
+    // either falls back to an exact match rather than matching other rows.
+    if (candidate.key != 'email' ||
+        value.contains('*') ||
+        value.contains('%')) {
+      query = eq(candidate.key, value);
+    } else {
+      // '_' matches any single character in ILIKE, and '\' is the escape.
+      final pattern = value.replaceAll(r'\', r'\\').replaceAll('_', r'\_');
+      query = ilike(candidate.key, pattern);
+    }
+
+    final owner = claimantId?.trim();
+    if (owner == null || owner.isEmpty || candidate.key == 'user_id') {
+      return query;
+    }
+    return query.or('user_id.is.null,user_id.eq.$owner');
   }
 }

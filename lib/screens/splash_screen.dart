@@ -154,31 +154,42 @@ class _SplashScreenState extends State<SplashScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final ready = _videoController.value.isInitialized;
+
+    // The clip is drawn on black, so the backdrop stays black to blend with it.
+    // A tap skips straight to the next screen.
     return Scaffold(
       backgroundColor: Colors.black,
-      body: SafeArea(
-        child: Column(
-          children: [
-            const SizedBox(height: 12),
-            Expanded(
-              child: Center(
-                child: AspectRatio(
-                  aspectRatio: _videoController.value.isInitialized
-                      ? _videoController.value.aspectRatio
-                      : 16 / 9,
-                  child: VideoPlayer(_videoController),
+      body: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: _navigateToNextScreen,
+        child: SafeArea(
+          child: Column(
+            children: [
+              Expanded(
+                child: Center(
+                  child: AnimatedOpacity(
+                    opacity: ready ? 1 : 0,
+                    duration: const Duration(milliseconds: 350),
+                    child: AspectRatio(
+                      aspectRatio: ready
+                          ? _videoController.value.aspectRatio
+                          : 16 / 9,
+                      child: VideoPlayer(_videoController),
+                    ),
+                  ),
                 ),
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.only(bottom: 20),
-              child: Image.asset(
-                'assets/w.png',
-                height: 56,
-                fit: BoxFit.contain,
+              Padding(
+                padding: const EdgeInsets.only(bottom: 28),
+                child: Image.asset(
+                  'assets/w.png',
+                  height: 52,
+                  fit: BoxFit.contain,
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

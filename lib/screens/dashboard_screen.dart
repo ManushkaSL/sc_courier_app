@@ -1,26 +1,24 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+
 import '../main.dart';
-import 'login_screen.dart';
-import 'settings_screen.dart';
-import 'extend_delivery_screen.dart';
-import 'gps_tracking_screen.dart';
-import 'delivery_details_screen.dart';
-import 'notifications_screen.dart';
 import '../models/delivery_status.dart';
+import '../models/delivery_view.dart';
 import '../models/rider_availability.dart';
 import '../services/location_service.dart';
 import '../services/push_notification_service.dart';
-import '../services/supabase_service.dart';
 import '../services/rider_service.dart';
-
-const _brandOrange = Color(0xFFF97316);
-const _successGreen = Color(0xFF4ADE80);
-const _appBg = Color(0xFF151515);
-const _surface = Color(0xFF222222);
-const _border = Color(0xFF343434);
-const _textMuted = Color(0xFFB8B8B8);
+import '../services/supabase_service.dart';
+import '../theme/app_theme.dart';
+import '../utils/launchers.dart';
+import '../widgets/app_ui.dart';
+import 'delivery_details_screen.dart';
+import 'extend_delivery_screen.dart';
+import 'gps_tracking_screen.dart';
+import 'login_screen.dart';
+import 'notifications_screen.dart';
+import 'settings_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
@@ -31,23 +29,30 @@ class DashboardScreen extends StatefulWidget {
   State<DashboardScreen> createState() => _DashboardScreenState();
 }
 
+enum _DeliveryTab { active, history }
+
 class _DashboardScreenState extends State<DashboardScreen> {
   final _locationService = LocationService();
   final _supabaseService = SupabaseService();
-  late String riderName = '';
-  late List<Map<String, dynamic>> _deliveries = [];
+  final _pushService = PushNotificationService();
+
+  String _riderName = '';
+  String? _photoUrl;
+  List<Map<String, dynamic>> _deliveries = [];
   DeliveryStats _stats = const DeliveryStats();
   bool _isLoading = true;
-  bool _isRefreshingDeliveries = false;
   bool _isRedirectingToLogin = false;
   RiderAvailability _availability = RiderAvailability.offline;
   bool _isSavingAvailability = false;
-  final _pushService = PushNotificationService();
+  bool _isTogglingTracking = false;
+  _DeliveryTab _tab = _DeliveryTab.active;
+
   StreamSubscription<String>? _tokenRefreshSubscription;
   int _unreadNotifications = 0;
   Future<void> Function()? _unsubscribeDeliveries;
   Future<void> Function()? _unsubscribeNotifications;
   Timer? _realtimeDebounce;
+  bool _didTryResumeTracking = false;
 
   @override
   void initState() {
@@ -55,74 +60,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
     _locationService.addListener(_onLocationChanged);
     _loadData();
     _registerForPush();
-    _subscribeToRealtime();
-  }
-
-  /// Live updates for work the admin assigns while the rider is looking at the
-  /// dashboard. The refresh button stays as the manual fallback.
-  void _subscribeToRealtime() {
     _unsubscribeDeliveries = _supabaseService.subscribeToDeliveryChanges(
       _onRemoteChange,
     );
-  }
-
-  /// A single assignment can touch trip and several delivery rows, so coalesce
-  /// the burst into one refetch instead of hammering the API per row.
-  void _onRemoteChange() {
-    _realtimeDebounce?.cancel();
-    _realtimeDebounce = Timer(const Duration(milliseconds: 400), () {
-      if (mounted) _refreshDeliveries(silent: true);
-    });
-  }
-
-  /// Registers this phone so the Edge Function can reach it, and re-registers
-  /// whenever FCM rotates the token.
-  Future<void> _registerForPush() async {
-    try {
-      final token = await _pushService.getFCMToken();
-      if (token != null) await _supabaseService.saveDeviceToken(token);
-
-      _tokenRefreshSubscription = _pushService.onTokenRefresh((newToken) {
-        _supabaseService.saveDeviceToken(newToken);
-      });
-
-      final currentUser = await _supabaseService.currentUserOrRestored();
-      if (currentUser != null && mounted) {
-        _unsubscribeNotifications = _supabaseService.subscribeToNotifications(
-          currentUser.id,
-          _loadUnreadCount,
-        );
-      }
-    } catch (e) {
-      // No push is bad, but it must not take the dashboard down with it.
-      debugPrint('Could not register for push notifications: $e');
-    }
-
-    // A notification that cold-started the app is handled here rather than in
-    // MyApp, so it does not race the splash screen's own navigation.
-    final launchPayload = _pushService.takeLaunchPayload();
-    if (launchPayload != null && mounted) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) openFromNotification(launchPayload);
-      });
-    }
-  }
-
-  Future<void> _loadUnreadCount() async {
-    try {
-      final count = await _supabaseService.unreadNotificationCount();
-      if (!mounted) return;
-      setState(() => _unreadNotifications = count);
-    } catch (e) {
-      debugPrint('Could not load unread notifications: $e');
-    }
-  }
-
-  Future<void> _openNotifications() async {
-    await Navigator.pushNamed(context, NotificationsScreen.routeName);
-    if (!mounted) return;
-    // The inbox marks things read, so the badge is stale on the way back.
-    await _loadUnreadCount();
   }
 
   @override
@@ -135,90 +75,130 @@ class _DashboardScreenState extends State<DashboardScreen> {
     super.dispose();
   }
 
+  // Data ---------------------------------------------------------------------
+
+  /// One assignment can touch a trip and several delivery rows at once, so a
+  /// burst of realtime events becomes a single refetch.
+  void _onRemoteChange() {
+    _realtimeDebounce?.cancel();
+    _realtimeDebounce = Timer(const Duration(milliseconds: 400), () {
+      if (mounted) _refreshDeliveries();
+    });
+  }
+
+  Future<void> _registerForPush() async {
+    try {
+      final token = await _pushService.getFCMToken();
+      if (token != null) await _supabaseService.saveDeviceToken(token);
+
+      _tokenRefreshSubscription = _pushService.onTokenRefresh(
+        _supabaseService.saveDeviceToken,
+      );
+
+      final currentUser = await _supabaseService.currentUserOrRestored();
+      if (currentUser != null && mounted) {
+        _unsubscribeNotifications = _supabaseService.subscribeToNotifications(
+          currentUser.id,
+          _loadUnreadCount,
+        );
+      }
+    } catch (e) {
+      debugPrint('Could not register for push notifications: $e');
+    }
+
+    // A notification that cold-started the app opens here, after the splash.
+    final launchPayload = _pushService.takeLaunchPayload();
+    if (launchPayload != null && mounted) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) openFromNotification(launchPayload);
+      });
+    }
+  }
+
+  Future<void> _loadUnreadCount() async {
+    try {
+      final count = await _supabaseService.unreadNotificationCount();
+      if (mounted) setState(() => _unreadNotifications = count);
+    } catch (e) {
+      debugPrint('Could not load unread notifications: $e');
+    }
+  }
+
   Future<void> _loadData() async {
     try {
       final currentUser = await _supabaseService.currentUserOrRestored();
       if (!mounted) return;
-
       if (currentUser == null) {
         _redirectToLogin();
         return;
       }
+
+      unawaited(_resumeTrackingIfNeeded());
 
       final profile = await RiderService().getRiderByUid(currentUser.id);
-      riderName = _profileValue(profile, ['full_name', 'Name'], 'Rider');
-      _availability = _supabaseService.availabilityFromProfile(profile);
-
-      final deliveries = await _supabaseService.getAssignedDeliveries();
-      unawaited(_loadUnreadCount());
-
-      if (mounted) {
-        setState(() {
-          _deliveries = deliveries;
-          _stats = DeliveryStats.fromDeliveries(deliveries);
-          _isLoading = false;
-        });
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() => _isLoading = false);
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('Error loading data: $e')));
-      }
-    }
-  }
-
-  /// [silent] skips the spinner on the refresh button: a realtime update
-  /// should not look like the rider pressed something.
-  Future<void> _refreshDeliveries({bool silent = false}) async {
-    if (_isRefreshingDeliveries) return;
-    if (!silent) setState(() => _isRefreshingDeliveries = true);
-
-    try {
-      final currentUser = await _supabaseService.currentUserOrRestored();
-      if (!mounted) return;
-
-      if (currentUser == null) {
-        _redirectToLogin();
-        return;
-      }
-
       final deliveries = await _supabaseService.getAssignedDeliveries();
       unawaited(_loadUnreadCount());
       if (!mounted) return;
 
       setState(() {
-        _deliveries = deliveries;
-        _stats = DeliveryStats.fromDeliveries(deliveries);
+        _riderName = _profileValue(profile, const ['Name', 'full_name']) ?? '';
+        _photoUrl = _profileValue(profile, const [
+          'Profile_Photo_Url',
+          'profile_photo_url',
+        ]);
+        _availability = _supabaseService.availabilityFromProfile(profile);
+        _applyDeliveries(deliveries);
         _isLoading = false;
       });
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not refresh deliveries: $e')),
-      );
-    } finally {
-      if (mounted && !silent) {
-        setState(() => _isRefreshingDeliveries = false);
-      }
+      setState(() => _isLoading = false);
+      showAppSnack(context, "Couldn't load your deliveries: $e", error: true);
     }
   }
 
-  Future<void> _pickAvailability() async {
-    if (_isSavingAvailability) return;
+  Future<void> _refreshDeliveries() async {
+    try {
+      final deliveries = await _supabaseService.getAssignedDeliveries();
+      unawaited(_loadUnreadCount());
+      if (!mounted) return;
+      setState(() => _applyDeliveries(deliveries));
+    } catch (e) {
+      debugPrint('Could not refresh deliveries: $e');
+    }
+  }
 
-    final selected = await showModalBottomSheet<RiderAvailability>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      builder: (_) => _AvailabilitySheet(current: _availability),
+  void _applyDeliveries(List<Map<String, dynamic>> deliveries) {
+    _deliveries = deliveries;
+    _stats = DeliveryStats.fromDeliveries(deliveries);
+  }
+
+  /// Tracking was on when the app last closed, or the OS killed the app while
+  /// it ran: turn it back on so customers keep seeing the rider.
+  Future<void> _resumeTrackingIfNeeded() async {
+    if (_didTryResumeTracking) return;
+    _didTryResumeTracking = true;
+
+    final error = await _locationService.resumeIfNeeded();
+    if (error == null || !mounted) return;
+    showAppSnack(
+      context,
+      'Live location is paused: $error',
+      error: true,
+      action: SnackBarAction(
+        label: 'Settings',
+        onPressed: _locationService.openAppSettings,
+      ),
     );
-    if (!mounted || selected == null || selected == _availability) return;
+  }
 
-    final messenger = ScaffoldMessenger.of(context);
+  // Actions ------------------------------------------------------------------
+
+  Future<void> _setAvailability(RiderAvailability selected) async {
+    if (_isSavingAvailability || selected == _availability) return;
+
     final previous = _availability;
-
-    // Optimistic: the pill flips right away and reverts if the write fails.
+    // Optimistic: flips right away and reverts if the write fails.
     setState(() {
       _availability = selected;
       _isSavingAvailability = true;
@@ -231,31 +211,54 @@ class _DashboardScreenState extends State<DashboardScreen> {
         _redirectToLogin();
         return;
       }
-
       await _supabaseService.updateRiderAvailability(
         riderId: currentUser.id,
         availability: selected,
       );
       if (!mounted) return;
-
-      messenger.showSnackBar(
-        SnackBar(content: Text('Availability set to ${selected.label}')),
-      );
+      showAppSnack(context, "You're now ${selected.label.toLowerCase()}");
     } catch (e) {
       if (!mounted) return;
       setState(() => _availability = previous);
-      messenger.showSnackBar(
-        SnackBar(content: Text('Could not save availability: $e')),
+      showAppSnack(
+        context,
+        e.toString().replaceFirst('Exception: ', ''),
+        error: true,
       );
     } finally {
       if (mounted) setState(() => _isSavingAvailability = false);
     }
   }
 
+  Future<void> _toggleTracking(bool turnOn) async {
+    if (_isTogglingTracking) return;
+    setState(() => _isTogglingTracking = true);
+
+    if (turnOn) {
+      final error = await _locationService.startTracking(
+        activeDeliveryId: DeliveryView(_currentJob ?? const {}).id,
+      );
+      if (mounted && error != null) {
+        showAppSnack(
+          context,
+          error,
+          error: true,
+          action: SnackBarAction(
+            label: 'Settings',
+            onPressed: _locationService.openAppSettings,
+          ),
+        );
+      }
+    } else {
+      await _locationService.stopTracking();
+    }
+
+    if (mounted) setState(() => _isTogglingTracking = false);
+  }
+
   void _redirectToLogin() {
     if (_isRedirectingToLogin) return;
     _isRedirectingToLogin = true;
-
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       Navigator.pushNamedAndRemoveUntil(
@@ -270,36 +273,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
     if (mounted) setState(() {});
   }
 
-  String _profileValue(
-    Map<String, dynamic>? profile,
-    List<String> keys,
-    String fallback,
-  ) {
-    if (profile == null) return fallback;
-    for (final key in keys) {
-      final value = profile[key];
-      if (value is String && value.trim().isNotEmpty) return value.trim();
-    }
-    return fallback;
+  Future<void> _openNotifications() async {
+    await Navigator.pushNamed(context, NotificationsScreen.routeName);
+    if (mounted) await _loadUnreadCount();
   }
 
   Future<void> _openSettings() async {
-    final shouldReload = await Navigator.pushNamed(
+    final changed = await Navigator.pushNamed(
       context,
       SettingsScreen.routeName,
     );
-    if (!mounted) return;
-    if (shouldReload == true) {
-      await _loadData();
-    }
-  }
-
-  void _openAddDelivery() {
-    Navigator.pushNamed(context, ExtendDeliveryScreen.routeName);
-  }
-
-  void _openGpsTracking() {
-    Navigator.pushNamed(context, GpsTrackingScreen.routeName);
+    if (mounted && changed == true) await _loadData();
   }
 
   Future<void> _openDeliveryDetails(Map<String, dynamic> delivery) async {
@@ -308,94 +292,396 @@ class _DashboardScreenState extends State<DashboardScreen> {
       DeliveryDetailsScreen.routeName,
       arguments: delivery,
     );
-    if (mounted) await _loadData();
+    if (mounted) await _refreshDeliveries();
+  }
+
+  Future<void> _openMap([Map<String, dynamic>? delivery]) async {
+    await Navigator.pushNamed(
+      context,
+      GpsTrackingScreen.routeName,
+      arguments: delivery == null ? null : {'delivery': delivery},
+    );
+    if (mounted) await _refreshDeliveries();
+  }
+
+  // Derived ------------------------------------------------------------------
+
+  /// The delivery the rider is working on right now, if any.
+  Map<String, dynamic>? get _currentJob {
+    for (final delivery in _deliveries) {
+      final stage = DeliveryView(delivery).stage;
+      if (stage == DeliveryStage.accepted ||
+          stage == DeliveryStage.pickedUp ||
+          stage == DeliveryStage.inTransit) {
+        return delivery;
+      }
+    }
+    return null;
+  }
+
+  List<Map<String, dynamic>> get _tabDeliveries {
+    final current = _currentJob;
+    final list = _deliveries.where((d) {
+      final open = DeliveryView(d).stage.isOpen;
+      return _tab == _DeliveryTab.active ? open : !open;
+    }).toList();
+    // The current job already has its own card above the list.
+    if (_tab == _DeliveryTab.active && current != null) {
+      list.removeWhere((d) => identical(d, current));
+    }
+    return list;
+  }
+
+  int get _historyCount =>
+      _deliveries.where((d) => !DeliveryView(d).stage.isOpen).length;
+
+  String? _profileValue(Map<String, dynamic>? profile, List<String> keys) {
+    if (profile == null) return null;
+    for (final key in keys) {
+      final value = profile[key];
+      if (value is String && value.trim().isNotEmpty) return value.trim();
+    }
+    return null;
+  }
+
+  // UI -----------------------------------------------------------------------
+
+  @override
+  Widget build(BuildContext context) {
+    final currentJob = _currentJob;
+    final tabDeliveries = _tabDeliveries;
+
+    return Scaffold(
+      floatingActionButton: FloatingActionButton(
+        onPressed: () async {
+          final added = await Navigator.pushNamed(
+            context,
+            ExtendDeliveryScreen.routeName,
+          );
+          if (added == true && mounted) await _refreshDeliveries();
+        },
+        tooltip: 'New delivery',
+        child: const Icon(Icons.add_rounded, size: 28),
+      ),
+      body: SafeArea(
+        child: RefreshIndicator(
+          onRefresh: _loadData,
+          color: AppColors.brand,
+          backgroundColor: AppColors.surface,
+          child: CustomScrollView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            slivers: [
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
+                sliver: SliverList.list(
+                  children: [
+                    _Header(
+                      name: _riderName,
+                      photoUrl: _photoUrl,
+                      unread: _unreadNotifications,
+                      onNotifications: _openNotifications,
+                      onSettings: _openSettings,
+                    ),
+                    const SizedBox(height: 20),
+                    _AvailabilitySelector(
+                      value: _availability,
+                      isSaving: _isSavingAvailability,
+                      onChanged: _setAvailability,
+                    ),
+                    const SizedBox(height: 12),
+                    _TrackingCard(
+                      isTracking: _locationService.isTracking,
+                      isBusy: _isTogglingTracking,
+                      onToggle: _toggleTracking,
+                      onOpenMap: () => _openMap(currentJob),
+                    ),
+                    const SizedBox(height: 20),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: StatTile(
+                            label: 'To pick up',
+                            value: _stats.toPickUp,
+                            icon: Icons.inventory_2_outlined,
+                            color: AppColors.info,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: StatTile(
+                            label: 'On the way',
+                            value: _stats.onTheWay,
+                            icon: Icons.local_shipping_outlined,
+                            color: AppColors.brand,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: StatTile(
+                            label: 'Delivered',
+                            value: _stats.delivered,
+                            icon: Icons.task_alt_rounded,
+                            color: AppColors.success,
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (currentJob != null) ...[
+                      const SizedBox(height: 24),
+                      const SectionLabel('Current job'),
+                      _CurrentJobCard(
+                        delivery: currentJob,
+                        onOpen: () => _openDeliveryDetails(currentJob),
+                        onMap: () => _openMap(currentJob),
+                      ),
+                    ],
+                    const SizedBox(height: 24),
+                    _TabSwitcher(
+                      tab: _tab,
+                      activeCount: _stats.active,
+                      historyCount: _historyCount,
+                      onChanged: (tab) => setState(() => _tab = tab),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
+                ),
+              ),
+              if (_isLoading)
+                const SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Center(child: CircularProgressIndicator()),
+                )
+              else if (tabDeliveries.isEmpty)
+                SliverToBoxAdapter(
+                  child: _tab == _DeliveryTab.active
+                      ? EmptyState(
+                          icon: Icons.inbox_outlined,
+                          title: currentJob == null
+                              ? 'No deliveries yet'
+                              : 'Nothing else queued',
+                          message: _availability.acceptsNewDeliveries
+                              ? 'New jobs appear here the moment they are assigned.'
+                              : 'Go available to start receiving jobs.',
+                        )
+                      : const EmptyState(
+                          icon: Icons.history_rounded,
+                          title: 'No past deliveries',
+                        ),
+                )
+              else
+                SliverPadding(
+                  padding: const EdgeInsets.symmetric(horizontal: 20),
+                  sliver: SliverList.separated(
+                    itemCount: tabDeliveries.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 10),
+                    itemBuilder: (_, index) {
+                      final delivery = tabDeliveries[index];
+                      return DeliveryCard(
+                        delivery: delivery,
+                        onTap: () => _openDeliveryDetails(delivery),
+                      );
+                    },
+                  ),
+                ),
+              const SliverToBoxAdapter(child: SizedBox(height: 96)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Header extends StatelessWidget {
+  final String name;
+  final String? photoUrl;
+  final int unread;
+  final VoidCallback onNotifications;
+  final VoidCallback onSettings;
+
+  const _Header({
+    required this.name,
+    required this.photoUrl,
+    required this.unread,
+    required this.onNotifications,
+    required this.onSettings,
+  });
+
+  String get _greeting {
+    final hour = DateTime.now().hour;
+    if (hour < 12) return 'Good morning';
+    if (hour < 17) return 'Good afternoon';
+    return 'Good evening';
   }
 
   @override
   Widget build(BuildContext context) {
-    final isTracking = _locationService.isTracking;
-    final position = _locationService.currentPosition;
+    final firstName = name.trim().split(RegExp(r'\s+')).first;
 
-    return Scaffold(
-      backgroundColor: _appBg,
-      appBar: AppBar(
-        backgroundColor: _appBg,
-        surfaceTintColor: Colors.transparent,
-        automaticallyImplyLeading: false,
-        titleSpacing: 20,
-        title: Row(
-          children: [
-            Image.asset('assets/logo.png', height: 24, width: 24),
-            const SizedBox(width: 10),
-            const Expanded(
-              child: Text(
-                'SC Courier Rider App',
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w800,
-                  fontSize: 18,
+    return Row(
+      children: [
+        GestureDetector(
+          onTap: onSettings,
+          child: AppAvatar(name: name, imageUrl: photoUrl, size: 48),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                _greeting,
+                style: const TextStyle(
+                  color: AppColors.textMuted,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
-            ),
-          ],
+              Text(
+                firstName.isEmpty ? 'Rider' : firstName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: AppColors.text,
+                  fontSize: 22,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: -0.4,
+                ),
+              ),
+            ],
+          ),
         ),
-        actions: [
-          _NotificationBell(
-            unreadCount: _unreadNotifications,
-            onTap: _openNotifications,
-          ),
-          IconButton(
-            icon: const Icon(Icons.settings_outlined),
-            color: Colors.white70,
-            tooltip: 'Settings',
-            onPressed: _openSettings,
-          ),
-          const SizedBox(width: 8),
+        _HeaderButton(
+          icon: Icons.notifications_none_rounded,
+          tooltip: 'Notifications',
+          badge: unread,
+          onTap: onNotifications,
+        ),
+        const SizedBox(width: 8),
+        _HeaderButton(
+          icon: Icons.settings_outlined,
+          tooltip: 'Settings',
+          onTap: onSettings,
+        ),
+      ],
+    );
+  }
+}
+
+class _HeaderButton extends StatelessWidget {
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onTap;
+  final int badge;
+
+  const _HeaderButton({
+    required this.icon,
+    required this.tooltip,
+    required this.onTap,
+    this.badge = 0,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Badge(
+      isLabelVisible: badge > 0,
+      label: Text(badge > 99 ? '99+' : '$badge'),
+      backgroundColor: AppColors.brand,
+      textColor: Colors.white,
+      offset: const Offset(-2, 2),
+      child: IconButton(
+        onPressed: onTap,
+        tooltip: tooltip,
+        style: IconButton.styleFrom(
+          backgroundColor: AppColors.surface,
+          fixedSize: const Size(46, 46),
+          side: const BorderSide(color: AppColors.border),
+        ),
+        icon: Icon(icon, size: 22),
+      ),
+    );
+  }
+}
+
+/// Three-way switch: one tap changes the rider's work state.
+class _AvailabilitySelector extends StatelessWidget {
+  final RiderAvailability value;
+  final bool isSaving;
+  final ValueChanged<RiderAvailability> onChanged;
+
+  const _AvailabilitySelector({
+    required this.value,
+    required this.isSaving,
+    required this.onChanged,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(5),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(AppRadius.lg),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Row(
+        children: [
+          for (final option in RiderAvailability.values)
+            Expanded(child: _segment(option)),
         ],
       ),
-      body: SafeArea(
-        top: false,
-        child: RefreshIndicator(
-          onRefresh: _loadData,
-          color: _brandOrange,
-          backgroundColor: _surface,
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
-            physics: const AlwaysScrollableScrollPhysics(),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
+    );
+  }
+
+  Widget _segment(RiderAvailability option) {
+    final selected = option == value;
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOut,
+      decoration: BoxDecoration(
+        color: selected
+            ? option.color.withValues(alpha: 0.16)
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(AppRadius.md),
+      ),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(AppRadius.md),
+          onTap: isSaving ? null : () => onChanged(option),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                _RiderHeader(
-                  riderName: riderName,
-                  availability: _availability,
-                  isSaving: _isSavingAvailability,
-                  onTap: _pickAvailability,
+                if (selected && isSaving)
+                  SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: option.color,
+                    ),
+                  )
+                else
+                  Icon(
+                    option.icon,
+                    size: 17,
+                    color: selected ? option.color : AppColors.textFaint,
+                  ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    option.label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: selected ? AppColors.text : AppColors.textMuted,
+                      fontSize: 13,
+                      fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                    ),
+                  ),
                 ),
-                const SizedBox(height: 14),
-                _GpsStatusTile(
-                  isTracking: isTracking,
-                  latitude: position?.latitude,
-                  longitude: position?.longitude,
-                  onTap: _openGpsTracking,
-                ),
-                const SizedBox(height: 18),
-                _StatsRow(stats: _stats),
-                const SizedBox(height: 22),
-                _SectionHeader(
-                  icon: Icons.local_shipping_outlined,
-                  label: 'Active Deliveries',
-                  isRefreshing: _isRefreshingDeliveries,
-                  onRefresh: () => _refreshDeliveries(),
-                ),
-                const SizedBox(height: 10),
-                _ActiveDeliveriesPanel(
-                  isLoading: _isLoading,
-                  deliveries: _deliveries,
-                  onDeliveryTap: _openDeliveryDetails,
-                ),
-                const SizedBox(height: 18),
-                _AddDeliveryPanel(onTap: _openAddDelivery),
               ],
             ),
           ),
@@ -405,915 +691,410 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 }
 
-class _NotificationBell extends StatelessWidget {
-  final int unreadCount;
-  final VoidCallback onTap;
-
-  const _NotificationBell({required this.unreadCount, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    return Stack(
-      alignment: Alignment.center,
-      children: [
-        IconButton(
-          icon: const Icon(Icons.notifications_none),
-          color: Colors.white70,
-          tooltip: 'Notifications',
-          onPressed: onTap,
-        ),
-        if (unreadCount > 0)
-          Positioned(
-            top: 8,
-            right: 6,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-              constraints: const BoxConstraints(minWidth: 17),
-              decoration: BoxDecoration(
-                color: _brandOrange,
-                borderRadius: BorderRadius.circular(30),
-                border: Border.all(color: _appBg, width: 1.5),
-              ),
-              child: Text(
-                unreadCount > 9 ? '9+' : '$unreadCount',
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w900,
-                  height: 1.3,
-                ),
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-}
-
-class _RiderHeader extends StatelessWidget {
-  final String riderName;
-  final RiderAvailability availability;
-  final bool isSaving;
-  final VoidCallback onTap;
-
-  const _RiderHeader({
-    required this.riderName,
-    required this.availability,
-    required this.isSaving,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: _surface,
-      borderRadius: BorderRadius.circular(8),
-      child: InkWell(
-        onTap: isSaving ? null : onTap,
-        borderRadius: BorderRadius.circular(8),
-        child: Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: _border),
-          ),
-          child: Row(
-            children: [
-              SizedBox(
-                width: 48,
-                height: 48,
-                child: Stack(
-                  children: [
-                    Container(
-                      width: 48,
-                      height: 48,
-                      decoration: const BoxDecoration(
-                        color: Color(0xFF3A2A20),
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(
-                        Icons.delivery_dining,
-                        color: _brandOrange,
-                        size: 26,
-                      ),
-                    ),
-                    Positioned(
-                      right: 0,
-                      bottom: 0,
-                      child: Container(
-                        width: 14,
-                        height: 14,
-                        decoration: BoxDecoration(
-                          color: availability.color,
-                          shape: BoxShape.circle,
-                          border: Border.all(color: _surface, width: 2),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      riderName.isEmpty ? 'Rider' : riderName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 20,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      availability.description,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: _textMuted, fontSize: 13),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 10),
-              if (isSaving)
-                const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: _brandOrange,
-                  ),
-                )
-              else
-                _StatusPill(
-                  label: availability.label,
-                  color: availability.color,
-                ),
-              Icon(
-                Icons.expand_more,
-                size: 20,
-                color: _textMuted.withValues(alpha: 0.7),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Bottom sheet the rider uses to set their own work state.
-class _AvailabilitySheet extends StatelessWidget {
-  final RiderAvailability current;
-
-  const _AvailabilitySheet({required this.current});
-
-  @override
-  Widget build(BuildContext context) {
-    return SafeArea(
-      top: false,
-      child: Container(
-        decoration: const BoxDecoration(
-          color: _surface,
-          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-        ),
-        padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: _border,
-                  borderRadius: BorderRadius.circular(4),
-                ),
-              ),
-            ),
-            const SizedBox(height: 18),
-            const Text(
-              'Set your availability',
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 18,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-            const SizedBox(height: 4),
-            const Text(
-              'New deliveries are only assigned to riders who are available.',
-              style: TextStyle(color: _textMuted, fontSize: 13),
-            ),
-            const SizedBox(height: 16),
-            for (final option in RiderAvailability.values) ...[
-              _AvailabilityOptionTile(
-                option: option,
-                selected: option == current,
-                onTap: () => Navigator.of(context).pop(option),
-              ),
-              if (option != RiderAvailability.values.last)
-                const SizedBox(height: 10),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _AvailabilityOptionTile extends StatelessWidget {
-  final RiderAvailability option;
-  final bool selected;
-  final VoidCallback onTap;
-
-  const _AvailabilityOptionTile({
-    required this.option,
-    required this.selected,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: selected
-          ? option.color.withValues(alpha: 0.10)
-          : Colors.white.withValues(alpha: 0.03),
-      borderRadius: BorderRadius.circular(12),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(12),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: selected ? option.color : _border,
-              width: selected ? 1.6 : 1,
-            ),
-          ),
-          child: Row(
-            children: [
-              Container(
-                width: 38,
-                height: 38,
-                decoration: BoxDecoration(
-                  color: option.color.withValues(alpha: 0.14),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Icon(option.icon, color: option.color, size: 20),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      option.label,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      option.description,
-                      style: const TextStyle(color: _textMuted, fontSize: 12),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 10),
-              Icon(
-                selected
-                    ? Icons.radio_button_checked
-                    : Icons.radio_button_unchecked,
-                color: selected
-                    ? option.color
-                    : _textMuted.withValues(alpha: 0.5),
-                size: 22,
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _GpsStatusTile extends StatelessWidget {
+class _TrackingCard extends StatelessWidget {
   final bool isTracking;
-  final double? latitude;
-  final double? longitude;
-  final VoidCallback onTap;
+  final bool isBusy;
+  final ValueChanged<bool> onToggle;
+  final VoidCallback onOpenMap;
 
-  const _GpsStatusTile({
+  const _TrackingCard({
     required this.isTracking,
-    required this.latitude,
-    required this.longitude,
-    required this.onTap,
+    required this.isBusy,
+    required this.onToggle,
+    required this.onOpenMap,
   });
 
   @override
   Widget build(BuildContext context) {
-    final color = isTracking ? _successGreen : const Color(0xFFFFB020);
-    final hasLocation = latitude != null && longitude != null;
+    final color = isTracking ? AppColors.success : AppColors.textMuted;
 
-    return Material(
-      color: isTracking
-          ? _successGreen.withValues(alpha: 0.08)
-          : const Color(0xFFFFB020).withValues(alpha: 0.08),
-      borderRadius: BorderRadius.circular(8),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(8),
-        child: Container(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: color.withValues(alpha: 0.28)),
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-          child: Row(
-            children: [
-              Icon(isTracking ? Icons.gps_fixed : Icons.gps_off, color: color),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      isTracking
-                          ? 'GPS tracking active'
-                          : 'GPS tracking is off',
-                      style: TextStyle(
-                        color: color,
-                        fontSize: 14,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      hasLocation
-                          ? '${latitude!.toStringAsFixed(4)}, ${longitude!.toStringAsFixed(4)}'
-                          : isTracking
-                          ? 'Waiting for current location'
-                          : 'Open settings to start rider location sharing',
-                      style: const TextStyle(color: _textMuted, fontSize: 12),
-                    ),
-                  ],
+    return AppCard(
+      onTap: onOpenMap,
+      padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
+      borderColor: isTracking
+          ? AppColors.success.withValues(alpha: 0.35)
+          : AppColors.border,
+      child: Row(
+        children: [
+          _PulseDot(active: isTracking, color: color),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Live location',
+                  style: TextStyle(
+                    color: AppColors.text,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
-              ),
-              const Icon(Icons.chevron_right, color: Colors.white54),
-            ],
+                Text(
+                  isTracking ? 'Customers can see you' : 'Off',
+                  style: TextStyle(
+                    color: color,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
           ),
-        ),
+          IconButton(
+            onPressed: onOpenMap,
+            tooltip: 'Open map',
+            icon: const Icon(Icons.map_outlined),
+          ),
+          if (isBusy)
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 16),
+              child: SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2.4),
+              ),
+            )
+          else
+            Switch(value: isTracking, onChanged: onToggle),
+        ],
       ),
     );
   }
 }
 
-class _StatsRow extends StatelessWidget {
-  final DeliveryStats stats;
-
-  const _StatsRow({required this.stats});
-
-  @override
-  Widget build(BuildContext context) {
-    // The three tiles partition the rider's deliveries: nothing is counted
-    // twice, so they add up to the work list below.
-    return Row(
-      children: [
-        Expanded(
-          child: _StatCard(
-            icon: Icons.inventory_2_outlined,
-            label: 'To pick up',
-            value: stats.toPickUp.toString(),
-            color: DeliveryStage.assigned.color,
-          ),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: _StatCard(
-            icon: Icons.local_shipping_outlined,
-            label: 'On the way',
-            value: stats.onTheWay.toString(),
-            color: DeliveryStage.inTransit.color,
-          ),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: _StatCard(
-            icon: Icons.check_circle_outline,
-            label: 'Delivered',
-            value: stats.delivered.toString(),
-            color: _successGreen,
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _StatCard extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final String value;
+/// Status dot that gently pulses while location is being shared.
+class _PulseDot extends StatefulWidget {
+  final bool active;
   final Color color;
 
-  const _StatCard({
-    required this.icon,
-    required this.label,
-    required this.value,
-    required this.color,
+  const _PulseDot({required this.active, required this.color});
+
+  @override
+  State<_PulseDot> createState() => _PulseDotState();
+}
+
+class _PulseDotState extends State<_PulseDot>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1400),
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.active) _controller.repeat();
+  }
+
+  @override
+  void didUpdateWidget(covariant _PulseDot oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active && !_controller.isAnimating) {
+      _controller.repeat();
+    } else if (!widget.active && _controller.isAnimating) {
+      _controller.stop();
+      _controller.value = 0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: 40,
+      height: 40,
+      child: AnimatedBuilder(
+        animation: _controller,
+        builder: (_, _) {
+          final t = _controller.value;
+          return Stack(
+            alignment: Alignment.center,
+            children: [
+              if (widget.active)
+                Container(
+                  width: 16 + 24 * t,
+                  height: 16 + 24 * t,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: widget.color.withValues(alpha: 0.35 * (1 - t)),
+                  ),
+                ),
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: widget.color.withValues(alpha: 0.12),
+                ),
+                child: Icon(
+                  widget.active
+                      ? Icons.my_location_rounded
+                      : Icons.location_disabled_rounded,
+                  color: widget.color,
+                  size: 20,
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Highlighted card for the job in progress, with its next stop.
+class _CurrentJobCard extends StatelessWidget {
+  final Map<String, dynamic> delivery;
+  final VoidCallback onOpen;
+  final VoidCallback onMap;
+
+  const _CurrentJobCard({
+    required this.delivery,
+    required this.onOpen,
+    required this.onMap,
   });
 
   @override
   Widget build(BuildContext context) {
-    return _SurfacePanel(
-      padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 10),
+    final view = DeliveryView(delivery);
+    final headingToPickup = view.isHeadingToPickup;
+
+    return AppCard(
+      onTap: onOpen,
+      padding: const EdgeInsets.all(18),
+      gradient: LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: [AppColors.brand.withValues(alpha: 0.22), AppColors.surface],
+      ),
+      borderColor: AppColors.brand.withValues(alpha: 0.4),
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Icon(icon, color: color, size: 21),
-          const SizedBox(height: 8),
-          FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Text(
-              value,
-              maxLines: 1,
-              style: TextStyle(
-                color: color,
-                fontSize: 20,
-                fontWeight: FontWeight.w900,
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  view.reference,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: AppColors.text,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
               ),
+              StatusBadge(status: view.rawStatus),
+            ],
+          ),
+          const SizedBox(height: 12),
+          StageProgress(step: view.stepNumber),
+          const SizedBox(height: 16),
+          Text(
+            headingToPickup ? 'NEXT: PICK UP' : 'NEXT: DELIVER TO',
+            style: TextStyle(
+              color: headingToPickup ? AppColors.info : AppColors.brandLight,
+              fontSize: 11,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.8,
             ),
           ),
           const SizedBox(height: 4),
           Text(
-            label,
-            maxLines: 1,
+            view.nextStopAddress ?? 'Address not provided',
+            maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(
-              color: _textMuted,
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
+              color: AppColors.text,
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+              height: 1.3,
             ),
           ),
-        ],
-      ),
-    );
-  }
-}
-
-class _SectionHeader extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final VoidCallback? onRefresh;
-  final bool isRefreshing;
-
-  const _SectionHeader({
-    required this.icon,
-    required this.label,
-    this.onRefresh,
-    this.isRefreshing = false,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Icon(icon, color: _brandOrange, size: 20),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Text(
-            label,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 17,
-              fontWeight: FontWeight.w800,
-            ),
-          ),
-        ),
-        if (onRefresh != null)
-          IconButton(
-            onPressed: isRefreshing ? null : onRefresh,
-            tooltip: 'Refresh deliveries',
-            visualDensity: VisualDensity.compact,
-            icon: isRefreshing
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: _brandOrange,
-                    ),
-                  )
-                : const Icon(
-                    Icons.refresh_rounded,
-                    size: 20,
-                    color: _brandOrange,
-                  ),
-          ),
-      ],
-    );
-  }
-}
-
-class _ActiveDeliveriesPanel extends StatelessWidget {
-  final bool isLoading;
-  final List<Map<String, dynamic>> deliveries;
-  final ValueChanged<Map<String, dynamic>> onDeliveryTap;
-
-  const _ActiveDeliveriesPanel({
-    required this.isLoading,
-    required this.deliveries,
-    required this.onDeliveryTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return _SurfacePanel(
-      padding: const EdgeInsets.all(16),
-      child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 200),
-        child: isLoading
-            ? const SizedBox(
-                height: 120,
-                child: Center(
-                  child: CircularProgressIndicator(color: _brandOrange),
-                ),
-              )
-            : deliveries.isEmpty
-            ? const _EmptyDeliveries()
-            : _DeliveriesList(
-                deliveries: deliveries,
-                onDeliveryTap: onDeliveryTap,
-              ),
-      ),
-    );
-  }
-}
-
-class _EmptyDeliveries extends StatelessWidget {
-  const _EmptyDeliveries();
-
-  @override
-  Widget build(BuildContext context) {
-    return const SizedBox(
-      height: 126,
-      child: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.inbox_outlined, color: Colors.white38, size: 34),
-            SizedBox(height: 8),
+          if (!headingToPickup && view.recipientName != null) ...[
+            const SizedBox(height: 4),
             Text(
-              'No active deliveries',
-              style: TextStyle(
-                color: _textMuted,
-                fontSize: 14,
-                fontWeight: FontWeight.w600,
-              ),
+              view.recipientName!,
+              style: const TextStyle(color: AppColors.textMuted, fontSize: 13),
             ),
           ],
-        ),
-      ),
-    );
-  }
-}
-
-class _DeliveriesList extends StatelessWidget {
-  final List<Map<String, dynamic>> deliveries;
-  final ValueChanged<Map<String, dynamic>> onDeliveryTap;
-
-  const _DeliveriesList({
-    required this.deliveries,
-    required this.onDeliveryTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      children: [
-        for (var index = 0; index < deliveries.length; index++) ...[
-          _DeliveryListRow(
-            delivery: deliveries[index],
-            onTap: () => onDeliveryTap(deliveries[index]),
-          ),
-          if (index != deliveries.length - 1)
-            Divider(color: Colors.white.withValues(alpha: 0.08), height: 18),
-        ],
-      ],
-    );
-  }
-}
-
-class _DeliveryListRow extends StatelessWidget {
-  final Map<String, dynamic> delivery;
-  final VoidCallback onTap;
-
-  const _DeliveryListRow({required this.delivery, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    final code =
-        _textValue(delivery, const ['tracking_code', 'parcel_id', 'id']) ??
-        'N/A';
-    final pickup = _textValue(delivery, const [
-      'pickup_address',
-      'pickLocation',
-      'pick_location',
-    ]);
-    final dropoff = _textValue(delivery, const [
-      'delivery_address',
-      'dropLocation',
-      'drop_location',
-    ]);
-    final recipient = _textValue(delivery, const [
-      'recipient_name',
-      'receiver_name',
-      'customer_name',
-    ]);
-    final price = _priceValue(delivery);
-
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(8),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+          const SizedBox(height: 16),
+          Row(
             children: [
-              Container(
-                width: 38,
-                height: 38,
-                decoration: BoxDecoration(
-                  color: _brandOrange.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: const Icon(
-                  Icons.local_shipping_outlined,
-                  color: _brandOrange,
-                  size: 20,
-                ),
-              ),
-              const SizedBox(width: 12),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            _shortCode(code),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 14,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        _DeliveryStatus(status: delivery['status']),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    _CompactDeliveryLine(
-                      icon: Icons.inventory_2_outlined,
-                      value: pickup ?? 'Pickup not set',
-                    ),
-                    const SizedBox(height: 5),
-                    _CompactDeliveryLine(
-                      icon: Icons.location_on_outlined,
-                      value: dropoff ?? 'Dropoff not set',
-                    ),
-                    if (recipient != null || price != null) ...[
-                      const SizedBox(height: 7),
-                      Text(
-                        [?recipient, ?price].join(' | '),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: _textMuted,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
-                  ],
+                child: FilledButton.icon(
+                  onPressed: () => navigateTo(
+                    context,
+                    point: view.nextStopPoint,
+                    address: view.nextStopAddress,
+                  ),
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size.fromHeight(48),
+                  ),
+                  icon: const Icon(Icons.navigation_rounded, size: 20),
+                  label: const Text('Navigate'),
                 ),
               ),
-              const SizedBox(width: 8),
-              const Padding(
-                padding: EdgeInsets.only(top: 8),
-                child: Icon(Icons.chevron_right, color: Colors.white38),
+              const SizedBox(width: 10),
+              IconButton(
+                onPressed: onMap,
+                tooltip: 'Live map',
+                style: IconButton.styleFrom(
+                  backgroundColor: AppColors.surfaceHighest,
+                  fixedSize: const Size(48, 48),
+                ),
+                icon: const Icon(Icons.map_outlined),
+              ),
+              const SizedBox(width: 10),
+              IconButton(
+                onPressed: onOpen,
+                tooltip: 'Details',
+                style: IconButton.styleFrom(
+                  backgroundColor: AppColors.surfaceHighest,
+                  fixedSize: const Size(48, 48),
+                ),
+                icon: const Icon(Icons.arrow_forward_rounded),
               ),
             ],
           ),
-        ),
-      ),
-    );
-  }
-}
-
-class _CompactDeliveryLine extends StatelessWidget {
-  final IconData icon;
-  final String value;
-
-  const _CompactDeliveryLine({required this.icon, required this.value});
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Icon(icon, color: _textMuted, size: 15),
-        const SizedBox(width: 7),
-        Expanded(
-          child: Text(
-            value,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(color: Colors.white70, fontSize: 12),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _DeliveryStatus extends StatelessWidget {
-  final dynamic status;
-
-  const _DeliveryStatus({required this.status});
-
-  @override
-  Widget build(BuildContext context) {
-    final stage = DeliveryStage.fromStatus(status);
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: stage.color.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: stage.color.withValues(alpha: 0.35)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(stage.icon, size: 12, color: stage.color),
-          const SizedBox(width: 5),
-          Text(
-            DeliveryStage.labelFor(status),
-            style: TextStyle(
-              color: stage.color,
-              fontSize: 11,
-              fontWeight: FontWeight.w800,
-            ),
-          ),
         ],
       ),
     );
   }
 }
 
-String? _textValue(Map<String, dynamic> data, List<String> keys) {
-  for (final key in keys) {
-    final value = data[key];
-    if (value == null) continue;
-    final text = value.toString().trim();
-    if (text.isNotEmpty) return text;
-  }
-  return null;
-}
+class _TabSwitcher extends StatelessWidget {
+  final _DeliveryTab tab;
+  final int activeCount;
+  final int historyCount;
+  final ValueChanged<_DeliveryTab> onChanged;
 
-String _shortCode(String code) {
-  if (code.length <= 12) return code;
-  return code.substring(0, 12);
-}
-
-String? _priceValue(Map<String, dynamic> delivery) {
-  final value = _textValue(delivery, const ['price', 'amount', 'delivery_fee']);
-  if (value == null) return null;
-  final number = num.tryParse(value);
-  if (number == null) return value;
-  return 'LKR ${number.toStringAsFixed(2)}';
-}
-
-class _AddDeliveryPanel extends StatelessWidget {
-  final VoidCallback onTap;
-
-  const _AddDeliveryPanel({required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    return _SurfacePanel(
-      padding: const EdgeInsets.all(16),
-      borderColor: _brandOrange.withValues(alpha: 0.22),
-      child: Row(
-        children: [
-          Container(
-            width: 42,
-            height: 42,
-            decoration: BoxDecoration(
-              color: _brandOrange.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: const Icon(
-              Icons.add_location_alt_outlined,
-              color: _brandOrange,
-            ),
-          ),
-          const SizedBox(width: 12),
-          const Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Add Delivery',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-                SizedBox(height: 2),
-                Text(
-                  'Create a new delivery request',
-                  style: TextStyle(color: _textMuted, fontSize: 12),
-                ),
-              ],
-            ),
-          ),
-          FilledButton.icon(
-            onPressed: onTap,
-            icon: const Icon(Icons.add, size: 18),
-            label: const Text('Add'),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _StatusPill extends StatelessWidget {
-  final String label;
-  final Color color;
-
-  const _StatusPill({required this.label, required this.color});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(30),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(
-          color: color,
-          fontSize: 12,
-          fontWeight: FontWeight.w800,
-        ),
-      ),
-    );
-  }
-}
-
-class _SurfacePanel extends StatelessWidget {
-  final Widget child;
-  final EdgeInsetsGeometry padding;
-  final Color borderColor;
-
-  const _SurfacePanel({
-    required this.child,
-    required this.padding,
-    this.borderColor = _border,
+  const _TabSwitcher({
+    required this.tab,
+    required this.activeCount,
+    required this.historyCount,
+    required this.onChanged,
   });
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: _surface,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: borderColor),
+    return Row(
+      children: [
+        _chip('Active', activeCount, _DeliveryTab.active),
+        const SizedBox(width: 8),
+        _chip('History', historyCount, _DeliveryTab.history),
+      ],
+    );
+  }
+
+  Widget _chip(String label, int count, _DeliveryTab value) {
+    final selected = tab == value;
+    return Material(
+      color: selected ? AppColors.text : AppColors.surface,
+      shape: StadiumBorder(
+        side: BorderSide(color: selected ? AppColors.text : AppColors.border),
       ),
-      padding: padding,
-      child: child,
+      child: InkWell(
+        customBorder: const StadiumBorder(),
+        onTap: () => onChanged(value),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+          child: Text(
+            '$label  $count',
+            style: TextStyle(
+              color: selected ? AppColors.background : AppColors.textMuted,
+              fontSize: 14,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A delivery in a list: reference, status, route, recipient and price.
+class DeliveryCard extends StatelessWidget {
+  final Map<String, dynamic> delivery;
+  final VoidCallback onTap;
+
+  const DeliveryCard({super.key, required this.delivery, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final view = DeliveryView(delivery);
+    final footer = [?view.recipientName, ?view.priceText].join('  ·  ');
+
+    return AppCard(
+      onTap: onTap,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              IconBubble(
+                icon: view.stage.icon,
+                color: view.stage.color,
+                size: 36,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  view.reference,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: AppColors.text,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              StatusBadge(status: view.rawStatus, compact: true),
+            ],
+          ),
+          const SizedBox(height: 14),
+          RouteStops(
+            pickup: view.pickupAddress,
+            dropoff: view.dropAddress,
+            dense: true,
+          ),
+          if (footer.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            const Divider(),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                const Icon(
+                  Icons.person_outline_rounded,
+                  size: 16,
+                  color: AppColors.textFaint,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    footer,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: AppColors.textMuted,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
     );
   }
 }

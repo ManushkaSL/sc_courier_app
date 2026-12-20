@@ -188,6 +188,24 @@ async function riderNicForTrip(tripId: string | null): Promise<string | null> {
   return text((await tripRow(tripId))?.rider_nic);
 }
 
+/** The rider a personal_delivery row is assigned to, as a NIC. */
+async function personalDeliveryRiderNic(
+  record: Record<string, unknown>,
+): Promise<string | null> {
+  const nic = text(record.assigned_rider_nic);
+  if (nic) return nic;
+
+  const userId = text(record.assigned_rider_user_id);
+  if (!userId) return null;
+  const { data } = await supabase
+    .from("rider")
+    .select("NIC")
+    .eq("user_id", userId)
+    .limit(1)
+    .maybeSingle();
+  return text(data?.NIC);
+}
+
 /** When the trip row itself was created, if the table records that. */
 function tripCreatedAt(trip: Record<string, unknown> | null): Date | null {
   if (!trip) return null;
@@ -411,6 +429,58 @@ async function buildMessages(payload: WebhookBody): Promise<Message[]> {
             tripId: oldTripId,
           });
         }
+      }
+      break;
+    }
+
+    case "personal_delivery_changed": {
+      // personal_delivery rows are assigned straight to a rider (by NIC or by
+      // auth user id) rather than through a trip. The app shows them as PD-<id>.
+      const deliveryId = `PD-${text(record.pd_id) ?? ""}`;
+      const destination = text(record.drop_address) ?? destinationOf(record);
+      const [newNic, oldNic] = await Promise.all([
+        personalDeliveryRiderNic(record),
+        personalDeliveryRiderNic(oldRecord),
+      ]);
+      const status = (text(record.status) ?? "").toLowerCase();
+
+      if (newNic && newNic !== oldNic) {
+        messages.push({
+          nic: newNic,
+          type: "trip_assigned",
+          title: "New delivery assigned",
+          body: destination
+            ? `You have a new delivery to ${destination}. Tap to see the details.`
+            : "You have been assigned a new delivery. Tap to see the details.",
+          deliveryId,
+        });
+      }
+      if (oldNic && oldNic !== newNic) {
+        messages.push({
+          nic: oldNic,
+          type: "delivery_reassigned",
+          title: "Delivery reassigned",
+          body: destination
+            ? `The delivery to ${destination} was moved to another rider.`
+            : "One of your deliveries was moved to another rider.",
+          deliveryId,
+        });
+      }
+      if (
+        newNic && newNic === oldNic && CANCELLED_STATUSES.includes(status) &&
+        !CANCELLED_STATUSES.includes(
+          (text(oldRecord.status) ?? "").toLowerCase(),
+        )
+      ) {
+        messages.push({
+          nic: newNic,
+          type: "delivery_cancelled",
+          title: "Delivery cancelled",
+          body: destination
+            ? `The delivery to ${destination} was cancelled.`
+            : "One of your deliveries was cancelled.",
+          deliveryId,
+        });
       }
       break;
     }

@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:ui' show Color;
 
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'rider_service.dart';
 import 'supabase_service.dart';
@@ -12,12 +14,19 @@ class LocationService extends ChangeNotifier {
   factory LocationService() => _instance;
   LocationService._internal();
 
+  // Tracking survives an app restart: these record that the rider had it on,
+  // so the dashboard can turn it back on after the OS kills the app.
+  static const _prefTrackingEnabled = 'location_tracking_enabled';
+  static const _prefTrackingRiderId = 'location_tracking_rider_id';
+  static const _prefActiveDeliveryId = 'location_tracking_delivery_id';
+
   bool _isTracking = false;
   Position? _currentPosition;
   String _statusMessage = 'GPS tracking is off';
   StreamSubscription<Position>? _positionStream;
   String? _trackingRiderId;
   String? _activeDeliveryId;
+  Future<String?>? _startInFlight;
   final _supabaseService = SupabaseService();
 
   bool get isTracking => _isTracking;
@@ -28,6 +37,7 @@ class LocationService extends ChangeNotifier {
   void setActiveDelivery(String? deliveryId) {
     _activeDeliveryId = deliveryId;
     notifyListeners();
+    if (_isTracking) unawaited(_persistTrackingState());
   }
 
   /// Returns null if permission is granted, otherwise a reason string.
@@ -51,10 +61,28 @@ class LocationService extends ChangeNotifier {
   }
 
   /// Starts GPS tracking. Returns an error message on failure, null on success.
-  Future<String?> startTracking({String? activeDeliveryId}) async {
+  ///
+  /// Safe to call while tracking is already running: it only updates the
+  /// active delivery instead of opening a second GPS stream.
+  Future<String?> startTracking({String? activeDeliveryId}) {
     if (activeDeliveryId != null) {
       _activeDeliveryId = activeDeliveryId;
     }
+
+    if (_isTracking && _positionStream != null) {
+      notifyListeners();
+      unawaited(_persistTrackingState());
+      return Future.value(null);
+    }
+
+    // Accept, the GPS screen and resume-on-launch can all ask at once; they
+    // share one start so only one stream is ever opened.
+    return _startInFlight ??= _startTracking().whenComplete(() {
+      _startInFlight = null;
+    });
+  }
+
+  Future<String?> _startTracking() async {
     final riderId = _supabaseService.currentUser?.id;
     if (riderId == null) {
       _statusMessage = 'Sign in before starting GPS tracking.';
@@ -77,10 +105,6 @@ class LocationService extends ChangeNotifier {
     const initialSettings = LocationSettings(
       accuracy: LocationAccuracy.high,
       timeLimit: Duration(seconds: 18),
-    );
-    const streamSettings = LocationSettings(
-      accuracy: LocationAccuracy.high,
-      distanceFilter: 10,
     );
 
     try {
@@ -108,23 +132,115 @@ class LocationService extends ChangeNotifier {
       return _statusMessage;
     }
 
-    _positionStream = Geolocator.getPositionStream(
-      locationSettings: streamSettings,
-    ).listen(
-      (position) async => _handlePosition(position),
-      onError: (e) {
-        _isTracking = false;
-        _statusMessage = 'Location error: $e';
-        notifyListeners();
-      },
-    );
+    // The rider stopped tracking while the first fix was still coming in.
+    if (!_isTracking) return null;
 
+    try {
+      _positionStream =
+          Geolocator.getPositionStream(
+            locationSettings: _streamSettings(),
+          ).listen(
+            (position) async => _handlePosition(position),
+            onError: _handleStreamError,
+          );
+    } catch (e) {
+      await _resetTrackingState();
+      _statusMessage = 'Location error: $e';
+      notifyListeners();
+      return _statusMessage;
+    }
+
+    await _persistTrackingState();
     return null;
+  }
+
+  /// Settings for the continuous stream.
+  ///
+  /// A plain [LocationSettings] stops delivering updates soon after the screen
+  /// locks, which freezes the rider on the customer's map. On Android the
+  /// stream runs inside a foreground service (the ongoing notification is what
+  /// the OS requires for that); on iOS background updates are enabled, which
+  /// needs the `location` entry in UIBackgroundModes.
+  LocationSettings _streamSettings() {
+    const distanceFilter = 10;
+
+    if (kIsWeb) {
+      return const LocationSettings(
+        accuracy: LocationAccuracy.high,
+        distanceFilter: distanceFilter,
+      );
+    }
+
+    switch (defaultTargetPlatform) {
+      case TargetPlatform.android:
+        return AndroidSettings(
+          accuracy: LocationAccuracy.high,
+          distanceFilter: distanceFilter,
+          intervalDuration: const Duration(seconds: 5),
+          foregroundNotificationConfig: const ForegroundNotificationConfig(
+            notificationTitle: 'Sharing your live location',
+            notificationText:
+                'Customers can follow their parcel while you are on a delivery.',
+            notificationChannelName: 'Live delivery tracking',
+            notificationIcon: AndroidResource(name: 'ic_notification'),
+            enableWakeLock: true,
+            setOngoing: true,
+            color: Color(0xFFF97316),
+          ),
+        );
+      case TargetPlatform.iOS:
+        return AppleSettings(
+          accuracy: LocationAccuracy.high,
+          distanceFilter: distanceFilter,
+          activityType: ActivityType.automotiveNavigation,
+          pauseLocationUpdatesAutomatically: false,
+          allowBackgroundLocationUpdates: true,
+          showBackgroundLocationIndicator: true,
+        );
+      default:
+        return const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          distanceFilter: distanceFilter,
+        );
+    }
+  }
+
+  /// The stream died (for example location was switched off). The saved
+  /// "tracking on" flag is kept, so the next launch tries again.
+  Future<void> _handleStreamError(Object error) async {
+    await _resetTrackingState();
+    _statusMessage = 'Location error: $error';
+    notifyListeners();
+  }
+
+  /// Turns tracking back on if it was running when the app last closed.
+  ///
+  /// Returns an error message when tracking should be running but could not
+  /// start, so the caller can tell the rider. Returns null when tracking was
+  /// resumed or was never on.
+  Future<String?> resumeIfNeeded() async {
+    if (_isTracking) return null;
+
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getBool(_prefTrackingEnabled) != true) return null;
+
+    final riderId = _supabaseService.currentUser?.id;
+    final savedRiderId = prefs.getString(_prefTrackingRiderId);
+    if (riderId == null || savedRiderId != riderId) {
+      // Saved by a different rider on this phone: never resume their session.
+      await _clearPersistedState();
+      return null;
+    }
+
+    return startTracking(
+      activeDeliveryId: prefs.getString(_prefActiveDeliveryId),
+    );
   }
 
   Future<void> stopTracking() async {
     final riderId = _trackingRiderId ?? _supabaseService.currentUser?.id;
     await _resetTrackingState();
+    await _clearPersistedState();
     notifyListeners();
 
     if (riderId != null) {
@@ -145,6 +261,28 @@ class LocationService extends ChangeNotifier {
     _activeDeliveryId = null;
     _currentPosition = null;
     _statusMessage = 'GPS tracking is off';
+  }
+
+  Future<void> _persistTrackingState() async {
+    final riderId = _trackingRiderId;
+    if (riderId == null) return;
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_prefTrackingEnabled, true);
+    await prefs.setString(_prefTrackingRiderId, riderId);
+    final deliveryId = _activeDeliveryId;
+    if (deliveryId == null) {
+      await prefs.remove(_prefActiveDeliveryId);
+    } else {
+      await prefs.setString(_prefActiveDeliveryId, deliveryId);
+    }
+  }
+
+  Future<void> _clearPersistedState() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_prefTrackingEnabled);
+    await prefs.remove(_prefTrackingRiderId);
+    await prefs.remove(_prefActiveDeliveryId);
   }
 
   Future<void> _handlePosition(Position position) async {

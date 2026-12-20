@@ -2,15 +2,12 @@ import 'package:flutter/material.dart';
 
 import '../services/location_service.dart';
 import '../services/push_notification_service.dart';
+import '../services/rider_service.dart';
 import '../services/supabase_service.dart';
+import '../theme/app_theme.dart';
+import '../widgets/app_ui.dart';
 import 'login_screen.dart';
 import 'profile_settings_screen.dart';
-
-const _brandOrange = Color(0xFFF97316);
-const _appBg = Color(0xFF151515);
-const _surface = Color(0xFF222222);
-const _border = Color(0xFF343434);
-const _textMuted = Color(0xFFB8B8B8);
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -24,34 +21,83 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   final _locationService = LocationService();
   final _supabaseService = SupabaseService();
+
   bool _profileChanged = false;
-  bool _handledRouteArguments = false;
+  bool _isLoggingOut = false;
+  String? _name;
+  String? _photoUrl;
+  String? _vehicle;
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (_handledRouteArguments) return;
-    _handledRouteArguments = true;
+  void initState() {
+    super.initState();
+    _loadProfile();
+  }
 
-    final arguments = ModalRoute.of(context)?.settings.arguments;
-    if (arguments is! Map || arguments['profileSaved'] != true) return;
+  Future<void> _loadProfile() async {
+    try {
+      final user = await _supabaseService.currentUserOrRestored();
+      if (user == null) return;
+      final profile = await RiderService().getRiderByUid(user.id);
+      if (!mounted || profile == null) return;
+
+      String? read(List<String> keys) {
+        for (final key in keys) {
+          final value = profile[key];
+          if (value is String && value.trim().isNotEmpty) return value.trim();
+        }
+        return null;
+      }
+
+      setState(() {
+        _name = read(const ['Name', 'full_name']);
+        _photoUrl = read(const ['Profile_Photo_Url', 'profile_photo_url']);
+        _vehicle = [
+          ?read(const ['Vehicle_Type', 'vehicle_type']),
+          ?read(const ['Vehicle_Number', 'Vehicle_No', 'vehicle_number']),
+        ].join(' · ');
+      });
+    } catch (_) {
+      // The header falls back to the login email.
+    }
+  }
+
+  Future<void> _openProfile() async {
+    final result = await Navigator.pushNamed(
+      context,
+      ProfileSettingsScreen.routeName,
+    );
+    if (!mounted || result == null) return;
 
     _profileChanged = true;
-    final photoUploadSkipped = arguments['photoUploadSkipped'] == true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _showProfileSavedMessage(photoUploadSkipped: photoUploadSkipped);
-    });
+    final photoProblem = result is Map ? result['photoProblem'] : null;
+    if (photoProblem is String) {
+      showAppSnack(context, photoProblem, error: true);
+    } else {
+      showAppSnack(context, 'Profile saved');
+    }
+    await _loadProfile();
   }
 
   Future<void> _logout() async {
-    if (_locationService.isTracking) {
-      await _locationService.stopTracking();
-    }
+    final confirmed = await confirmAction(
+      context,
+      title: 'Log out?',
+      message: 'Live location sharing stops when you log out.',
+      confirmLabel: 'Log out',
+      destructive: true,
+    );
+    if (!confirmed) return;
 
-    // Unregister this phone first: after signOut the delete would be blocked by
-    // the device_tokens row-level policy, and the next rider to sign in here
-    // would keep receiving the previous rider's assignments.
+    setState(() => _isLoggingOut = true);
+
+    // Always, not only while tracking: it also clears the saved "resume
+    // tracking" flag and marks the rider offline for customers.
+    await _locationService.stopTracking();
+
+    // Unregister the phone before signing out: afterwards the delete is
+    // blocked by row level security, and the next rider to sign in here
+    // would receive the previous rider's assignments.
     final pushService = PushNotificationService();
     final token = await pushService.getFCMToken();
     if (token != null) {
@@ -62,8 +108,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       }
     }
     await pushService.deleteToken();
-
     await _supabaseService.signOut();
+
     if (!mounted) return;
     Navigator.pushNamedAndRemoveUntil(
       context,
@@ -72,121 +118,131 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Future<void> _openProfileSettings() async {
-    final updatedProfile = await Navigator.pushNamed(
-      context,
-      ProfileSettingsScreen.routeName,
-    );
-    if (!mounted || updatedProfile == null) return;
-
-    final photoUploadSkipped =
-        updatedProfile is Map && updatedProfile['photoUploadSkipped'] == true;
-    setState(() => _profileChanged = true);
-    _showProfileSavedMessage(photoUploadSkipped: photoUploadSkipped);
-  }
-
-  void _showProfileSavedMessage({required bool photoUploadSkipped}) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          photoUploadSkipped
-              ? 'Profile saved. Photo upload skipped because storage is not set up.'
-              : 'Profile settings saved successfully.',
-        ),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: _appBg,
-      appBar: AppBar(
-        backgroundColor: _appBg,
-        surfaceTintColor: Colors.transparent,
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back_ios_new, color: Colors.white),
-          onPressed: () => Navigator.pop(context, _profileChanged),
-        ),
-        title: const Text(
-          'Settings',
-          style: TextStyle(
-            color: Colors.white,
-            fontWeight: FontWeight.w800,
-            fontSize: 18,
+    final email = _supabaseService.currentUser?.email;
+
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) Navigator.pop(context, _profileChanged);
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back_rounded),
+            tooltip: 'Back',
+            onPressed: () => Navigator.pop(context, _profileChanged),
           ),
+          title: const Text('Settings'),
         ),
-      ),
-      body: SafeArea(
-        top: false,
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
-          children: [
-            const _SettingsSectionTitle('Account'),
-            _SettingsGroup(
-              children: [
-                _SettingsTile(
-                  icon: Icons.person_outline,
-                  label: 'Profile',
-                  subtitle: 'Name, phone, photo, and vehicle details',
-                  onTap: _openProfileSettings,
+        body: BusyOverlay(
+          isLoading: _isLoggingOut,
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
+            children: [
+              AppCard(
+                onTap: _openProfile,
+                padding: const EdgeInsets.all(18),
+                child: Row(
+                  children: [
+                    AppAvatar(name: _name, imageUrl: _photoUrl, size: 60),
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _name ?? 'Your profile',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: AppColors.text,
+                              fontSize: 18,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                          if (email != null)
+                            Text(
+                              email,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: AppColors.textMuted,
+                                fontSize: 13,
+                              ),
+                            ),
+                          if (_vehicle != null && _vehicle!.isNotEmpty) ...[
+                            const SizedBox(height: 6),
+                            Text(
+                              _vehicle!,
+                              style: const TextStyle(
+                                color: AppColors.brandLight,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const Icon(
+                      Icons.chevron_right_rounded,
+                      color: AppColors.textFaint,
+                    ),
+                  ],
                 ),
-              ],
-            ),
-            const SizedBox(height: 22),
-            const _SettingsSectionTitle('Permissions'),
-            _SettingsGroup(
-              children: [
-                _SettingsTile(
-                  icon: Icons.tune_outlined,
-                  label: 'App Location Permission',
-                  subtitle: 'Manage this app permission',
-                  onTap: _locationService.openAppSettings,
+              ),
+              const SizedBox(height: 28),
+              const SectionLabel('Location'),
+              _SettingsGroup(
+                children: [
+                  _SettingsRow(
+                    icon: Icons.location_on_outlined,
+                    color: AppColors.success,
+                    title: 'Location permission',
+                    onTap: _locationService.openAppSettings,
+                  ),
+                  _SettingsRow(
+                    icon: Icons.gps_fixed_rounded,
+                    color: AppColors.info,
+                    title: 'Device GPS',
+                    onTap: _locationService.openLocationSettings,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 28),
+              const SectionLabel('Account'),
+              _SettingsGroup(
+                children: [
+                  _SettingsRow(
+                    icon: Icons.person_outline_rounded,
+                    color: AppColors.brand,
+                    title: 'Edit profile',
+                    onTap: _openProfile,
+                  ),
+                  _SettingsRow(
+                    icon: Icons.logout_rounded,
+                    color: AppColors.danger,
+                    title: 'Log out',
+                    destructive: true,
+                    onTap: _logout,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 32),
+              const Center(
+                child: Text(
+                  'SC Courier Rider',
+                  style: TextStyle(
+                    color: AppColors.textFaint,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
-                const _SettingsDivider(),
-                _SettingsTile(
-                  icon: Icons.location_on_outlined,
-                  label: 'Device GPS',
-                  subtitle: 'Open device location settings',
-                  onTap: _locationService.openLocationSettings,
-                ),
-              ],
-            ),
-            const SizedBox(height: 22),
-            const _SettingsSectionTitle('Account Access'),
-            _SettingsGroup(
-              children: [
-                _SettingsTile(
-                  icon: Icons.logout,
-                  label: 'Logout',
-                  subtitle: 'Sign out from this rider account',
-                  iconColor: Colors.redAccent,
-                  onTap: _logout,
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _SettingsSectionTitle extends StatelessWidget {
-  final String label;
-
-  const _SettingsSectionTitle(this.label);
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(left: 2, bottom: 8),
-      child: Text(
-        label,
-        style: const TextStyle(
-          color: _textMuted,
-          fontSize: 12,
-          fontWeight: FontWeight.w800,
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -200,107 +256,64 @@ class _SettingsGroup extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return _SurfacePanel(
+    return AppCard(
       padding: EdgeInsets.zero,
-      child: Column(children: children),
+      child: Column(
+        children: [
+          for (var i = 0; i < children.length; i++) ...[
+            if (i > 0) const Divider(indent: 64),
+            children[i],
+          ],
+        ],
+      ),
     );
   }
 }
 
-class _SettingsDivider extends StatelessWidget {
-  const _SettingsDivider();
-
-  @override
-  Widget build(BuildContext context) {
-    return const Divider(height: 1, color: Colors.white10, indent: 58);
-  }
-}
-
-class _SettingsTile extends StatelessWidget {
+class _SettingsRow extends StatelessWidget {
   final IconData icon;
-  final String label;
-  final String subtitle;
-  final Color iconColor;
+  final Color color;
+  final String title;
   final VoidCallback onTap;
+  final bool destructive;
 
-  const _SettingsTile({
+  const _SettingsRow({
     required this.icon,
-    required this.label,
-    required this.subtitle,
-    this.iconColor = _brandOrange,
+    required this.color,
+    required this.title,
     required this.onTap,
+    this.destructive = false,
   });
 
   @override
   Widget build(BuildContext context) {
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(8),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-          child: Row(
-            children: [
-              Container(
-                width: 36,
-                height: 36,
-                decoration: BoxDecoration(
-                  color: iconColor.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Icon(icon, color: iconColor, size: 20),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 14,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      subtitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: _textMuted, fontSize: 12),
-                    ),
-                  ],
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(AppRadius.lg),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+        child: Row(
+          children: [
+            IconBubble(icon: icon, color: color, size: 38),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                title,
+                style: TextStyle(
+                  color: destructive ? AppColors.danger : AppColors.text,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
                 ),
               ),
-              const Icon(Icons.chevron_right, color: Colors.white54, size: 20),
-            ],
-          ),
+            ),
+            if (!destructive)
+              const Icon(
+                Icons.chevron_right_rounded,
+                color: AppColors.textFaint,
+              ),
+          ],
         ),
       ),
-    );
-  }
-}
-
-class _SurfacePanel extends StatelessWidget {
-  final Widget child;
-  final EdgeInsetsGeometry padding;
-
-  const _SurfacePanel({required this.child, required this.padding});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: _surface,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: _border),
-      ),
-      padding: padding,
-      child: child,
     );
   }
 }

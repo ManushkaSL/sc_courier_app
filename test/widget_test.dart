@@ -34,15 +34,15 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.text('SC Courier Rider App'), findsOneWidget);
-    expect(find.text('Login'), findsOneWidget);
+    expect(find.text('Welcome back'), findsOneWidget);
+    expect(find.text('Sign in'), findsOneWidget);
     expect(find.text('Create an account'), findsOneWidget);
 
     await tester.tap(find.text('Create an account'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
 
-    expect(find.text('Register'), findsOneWidget);
-    expect(find.text('Back to login'), findsOneWidget);
+    expect(find.text('Create account'), findsWidgets);
+    expect(find.text('Your account'), findsOneWidget);
   });
 }

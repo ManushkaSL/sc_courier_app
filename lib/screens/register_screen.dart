@@ -5,17 +5,11 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../services/rider_service.dart';
 import '../services/supabase_service.dart';
+import '../theme/app_theme.dart';
 import '../utils/validators.dart';
-import '../widgets/loading_overlay.dart';
+import '../widgets/app_ui.dart';
 import 'dashboard_screen.dart';
 import 'login_screen.dart';
-
-const _brandOrange = Color(0xFFF97316);
-const _appBg = Color(0xFF151515);
-const _surface = Color(0xFF222222);
-const _surfaceSoft = Color(0xFF2A2A2A);
-const _border = Color(0xFF343434);
-const _textMuted = Color(0xFFB8B8B8);
 
 class RegisterScreen extends StatefulWidget {
   const RegisterScreen({super.key});
@@ -156,7 +150,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
         'Vehicle_No': _vehicleNumberController.text.trim(),
         'driving_license': _drivingLicenseController.text.trim(),
         'Driver_Licence_No': _drivingLicenseController.text.trim(),
-        'created_at_iso': DateTime.now().toIso8601String(),
+        'created_at_iso': DateTime.now().toUtc().toIso8601String(),
       };
 
       await RiderService().saveRider(riderPayload);
@@ -256,554 +250,303 @@ class _RegisterScreenState extends State<RegisterScreen> {
     return 'Registration failed: $rawMessage';
   }
 
+  static const _steps = [
+    (title: 'Your account', icon: Icons.person_outline_rounded),
+    (title: 'About you', icon: Icons.badge_outlined),
+    (title: 'Your vehicle', icon: Icons.two_wheeler_rounded),
+  ];
+
   @override
   Widget build(BuildContext context) {
-    final stepTitles = ['Account', 'Personal', 'Vehicle'];
-    final stepSubtitles = [
-      'Create your rider login.',
-      'Add identity and contact details.',
-      'Add your delivery vehicle details.',
-    ];
+    final isLast = _currentStep == _steps.length - 1;
 
-    return Scaffold(
-      backgroundColor: _appBg,
-      appBar: AppBar(
-        backgroundColor: _appBg,
-        surfaceTintColor: Colors.transparent,
-        titleSpacing: 20,
-        title: Row(
-          children: [
-            Image.asset('assets/logo.png', height: 24, width: 24),
-            const SizedBox(width: 10),
-            const Expanded(
-              child: Text(
-                'SC Courier Rider App',
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w800,
-                  fontSize: 18,
-                ),
-              ),
-            ),
-          ],
+    return PopScope(
+      canPop: _currentStep == 0,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _backStep();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back_rounded),
+            tooltip: 'Back',
+            onPressed: _currentStep == 0
+                ? () => Navigator.maybePop(context)
+                : _backStep,
+          ),
+          title: const Text('Create account'),
         ),
-      ),
-      body: LoadingOverlay(
-        isLoading: _isLoading,
-        child: SafeArea(
-          top: false,
+        body: BusyOverlay(
+          isLoading: _isLoading,
           child: Form(
             key: _formKey,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 20, 20, 0),
+                  padding: const EdgeInsets.fromLTRB(24, 4, 24, 0),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      const _AuthHeader(
-                        title: 'Register',
-                        subtitle: 'Set up your rider account.',
+                      StageProgress(
+                        step: _currentStep + 1,
+                        total: _steps.length,
                       ),
                       const SizedBox(height: 18),
-                      _StepHeader(
-                        currentStep: _currentStep,
-                        title: stepTitles[_currentStep],
-                        subtitle: stepSubtitles[_currentStep],
+                      Text(
+                        'Step ${_currentStep + 1} of ${_steps.length}',
+                        style: const TextStyle(
+                          color: AppColors.brandLight,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        _steps[_currentStep].title,
+                        style: Theme.of(context).textTheme.headlineSmall,
                       ),
                     ],
                   ),
                 ),
-                const SizedBox(height: 14),
+                const SizedBox(height: 20),
                 Expanded(
-                  child: ListView(
-                    padding: const EdgeInsets.fromLTRB(20, 0, 20, 18),
-                    children: [
-                      _SurfacePanel(
-                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
-                        child: _currentStepContent(),
-                      ),
-                    ],
+                  child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 250),
+                    child: ListView(
+                      key: ValueKey(_currentStep),
+                      padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+                      children: [_currentStepContent()],
+                    ),
                   ),
                 ),
-                _RegisterActions(
-                  currentStep: _currentStep,
-                  onBack: _currentStep == 0 ? null : _backStep,
-                  onNext: _currentStep == 2 ? _handleRegister : _nextStep,
+                SafeArea(
+                  top: false,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(24, 8, 24, 16),
+                    child: FilledButton(
+                      onPressed: _isLoading
+                          ? null
+                          : (isLast ? _handleRegister : _nextStep),
+                      child: Text(isLast ? 'Create account' : 'Continue'),
+                    ),
+                  ),
                 ),
               ],
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _passwordToggle(bool obscured, VoidCallback onToggle) {
+    return IconButton(
+      onPressed: onToggle,
+      tooltip: obscured ? 'Show password' : 'Hide password',
+      icon: Icon(
+        obscured ? Icons.visibility_outlined : Icons.visibility_off_outlined,
       ),
     );
   }
 
   Widget _currentStepContent() {
-    if (_currentStep == 0) {
-      return Column(
-        children: [
-          _AuthField(
-            controller: _fullNameController,
-            label: 'Full Name',
-            validator: Validators.validateName,
-          ),
-          _AuthField(
-            controller: _phoneNumberController,
-            label: 'Phone Number',
-            keyboardType: TextInputType.phone,
-            validator: Validators.validatePhoneNumber,
-          ),
-          _AuthField(
-            controller: _branchController,
-            label: 'Branch',
-            validator: (v) => Validators.validateRequired(v, 'Branch'),
-          ),
-          _AuthField(
-            controller: _emailController,
-            label: 'Email',
-            keyboardType: TextInputType.emailAddress,
-            validator: Validators.validateEmail,
-          ),
-          _AuthField(
-            controller: _passwordController,
-            label: 'Password',
-            obscureText: _obscurePassword,
-            validator: Validators.validatePassword,
-            suffixIcon: IconButton(
-              onPressed: () =>
-                  setState(() => _obscurePassword = !_obscurePassword),
-              icon: Icon(
-                _obscurePassword
-                    ? Icons.visibility_outlined
-                    : Icons.visibility_off_outlined,
-                color: _textMuted,
+    switch (_currentStep) {
+      case 0:
+        return Column(
+          children: [
+            AppTextField(
+              controller: _fullNameController,
+              label: 'Full name',
+              icon: Icons.person_outline_rounded,
+              textCapitalization: TextCapitalization.words,
+              autofillHints: const [AutofillHints.name],
+              validator: Validators.validateName,
+            ),
+            AppTextField(
+              controller: _phoneNumberController,
+              label: 'Phone number',
+              icon: Icons.phone_outlined,
+              keyboardType: TextInputType.phone,
+              autofillHints: const [AutofillHints.telephoneNumber],
+              validator: Validators.validatePhoneNumber,
+            ),
+            AppTextField(
+              controller: _branchController,
+              label: 'Branch',
+              icon: Icons.store_mall_directory_outlined,
+              textCapitalization: TextCapitalization.words,
+              validator: (v) => Validators.validateRequired(v, 'Branch'),
+            ),
+            AppTextField(
+              controller: _emailController,
+              label: 'Email',
+              icon: Icons.alternate_email_rounded,
+              keyboardType: TextInputType.emailAddress,
+              autofillHints: const [AutofillHints.email],
+              validator: Validators.validateEmail,
+            ),
+            AppTextField(
+              controller: _passwordController,
+              label: 'Password',
+              icon: Icons.lock_outline_rounded,
+              obscureText: _obscurePassword,
+              autofillHints: const [AutofillHints.newPassword],
+              validator: Validators.validatePassword,
+              suffix: _passwordToggle(
+                _obscurePassword,
+                () => setState(() => _obscurePassword = !_obscurePassword),
               ),
             ),
-          ),
-          _AuthField(
-            controller: _confirmPasswordController,
-            label: 'Confirm Password',
-            obscureText: _obscureConfirmPassword,
-            validator: (v) => Validators.validatePasswordMatch(
-              v,
-              _passwordController.text,
-            ),
-            suffixIcon: IconButton(
-              onPressed: () => setState(
-                () => _obscureConfirmPassword = !_obscureConfirmPassword,
-              ),
-              icon: Icon(
-                _obscureConfirmPassword
-                    ? Icons.visibility_outlined
-                    : Icons.visibility_off_outlined,
-                color: _textMuted,
+            AppTextField(
+              controller: _confirmPasswordController,
+              label: 'Confirm password',
+              icon: Icons.lock_outline_rounded,
+              obscureText: _obscureConfirmPassword,
+              textInputAction: TextInputAction.done,
+              validator: (v) =>
+                  Validators.validatePasswordMatch(v, _passwordController.text),
+              suffix: _passwordToggle(
+                _obscureConfirmPassword,
+                () => setState(
+                  () => _obscureConfirmPassword = !_obscureConfirmPassword,
+                ),
               ),
             ),
-          ),
-        ],
-      );
+          ],
+        );
+      case 1:
+        return Column(
+          children: [
+            AppTextField(
+              controller: _nicNumberController,
+              label: 'NIC number',
+              icon: Icons.badge_outlined,
+              validator: Validators.validateNIC,
+            ),
+            AppTextField(
+              controller: _homeAddressController,
+              label: 'Home address',
+              icon: Icons.home_outlined,
+              minLines: 2,
+              maxLines: 3,
+              keyboardType: TextInputType.streetAddress,
+              textCapitalization: TextCapitalization.words,
+              validator: (v) => Validators.validateRequired(v, 'Home address'),
+            ),
+            AppTextField(
+              controller: _emergencyContactController,
+              label: 'Emergency contact number',
+              icon: Icons.contact_emergency_outlined,
+              keyboardType: TextInputType.phone,
+              textInputAction: TextInputAction.done,
+              validator: Validators.validatePhoneNumber,
+            ),
+          ],
+        );
+      default:
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            VehicleTypePicker(
+              value: _vehicleType,
+              onChanged: (v) => setState(() => _vehicleType = v),
+            ),
+            const SizedBox(height: 20),
+            AppTextField(
+              controller: _vehicleNumberController,
+              label: 'Vehicle number',
+              icon: Icons.pin_outlined,
+              textCapitalization: TextCapitalization.characters,
+              validator: Validators.validateVehicleNumber,
+            ),
+            AppTextField(
+              controller: _drivingLicenseController,
+              label: 'Driving licence number',
+              icon: Icons.credit_card_outlined,
+              textInputAction: TextInputAction.done,
+              textCapitalization: TextCapitalization.characters,
+              validator: (v) =>
+                  Validators.validateRequired(v, 'Driving licence number'),
+            ),
+          ],
+        );
     }
-
-    if (_currentStep == 1) {
-      return Column(
-        children: [
-          _AuthField(
-            controller: _nicNumberController,
-            label: 'NIC Number',
-            validator: Validators.validateNIC,
-          ),
-          _AuthField(
-            controller: _homeAddressController,
-            label: 'Home Address',
-            minLines: 2,
-            maxLines: 3,
-            validator: (v) => Validators.validateRequired(v, 'Home Address'),
-          ),
-          _AuthField(
-            controller: _emergencyContactController,
-            label: 'Emergency Contact',
-            keyboardType: TextInputType.phone,
-            validator: Validators.validatePhoneNumber,
-          ),
-        ],
-      );
-    }
-
-    return Column(
-      children: [
-        _VehicleTypeField(
-          vehicleType: _vehicleType,
-          onChanged: (v) => setState(() => _vehicleType = v),
-        ),
-        _AuthField(
-          controller: _vehicleNumberController,
-          label: 'Vehicle Number',
-          validator: Validators.validateVehicleNumber,
-        ),
-        _AuthField(
-          controller: _drivingLicenseController,
-          label: 'Driving License Number',
-          validator: (v) =>
-              Validators.validateRequired(v, 'Driving License Number'),
-        ),
-      ],
-    );
   }
 }
 
-class _AuthHeader extends StatelessWidget {
-  final String title;
-  final String subtitle;
+/// Three big tappable cards instead of a dropdown.
+class VehicleTypePicker extends StatelessWidget {
+  final String? value;
+  final ValueChanged<String> onChanged;
 
-  const _AuthHeader({required this.title, required this.subtitle});
+  const VehicleTypePicker({
+    super.key,
+    required this.value,
+    required this.onChanged,
+  });
+
+  static const options = [
+    (value: 'Bike', icon: Icons.two_wheeler_rounded),
+    (value: 'Three Wheeler', icon: Icons.electric_rickshaw_rounded),
+    (value: 'Van', icon: Icons.airport_shuttle_rounded),
+  ];
 
   @override
   Widget build(BuildContext context) {
     return Row(
       children: [
-        Container(
-          width: 56,
-          height: 56,
-          decoration: BoxDecoration(
-            color: _brandOrange.withValues(alpha: 0.12),
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: const Icon(Icons.delivery_dining, color: _brandOrange),
-        ),
-        const SizedBox(width: 14),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                title,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 24,
-                  fontWeight: FontWeight.w900,
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                subtitle,
-                style: const TextStyle(color: _textMuted, fontSize: 13),
-              ),
-            ],
-          ),
-        ),
+        for (var i = 0; i < options.length; i++) ...[
+          if (i > 0) const SizedBox(width: 10),
+          Expanded(child: _option(options[i].value, options[i].icon)),
+        ],
       ],
     );
   }
-}
 
-class _StepHeader extends StatelessWidget {
-  final int currentStep;
-  final String title;
-  final String subtitle;
-
-  const _StepHeader({
-    required this.currentStep,
-    required this.title,
-    required this.subtitle,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return _SurfacePanel(
-      padding: const EdgeInsets.all(14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  title,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 17,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-              ),
-              Text(
-                'Step ${currentStep + 1} of 3',
-                style: const TextStyle(
-                  color: _textMuted,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 4),
-          Text(
-            subtitle,
-            style: const TextStyle(color: _textMuted, fontSize: 12),
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: List.generate(3, (i) {
-              final isActive = i <= currentStep;
-              return Expanded(
-                child: Container(
-                  height: 4,
-                  margin: EdgeInsets.only(right: i == 2 ? 0 : 6),
-                  decoration: BoxDecoration(
-                    color: isActive ? _brandOrange : Colors.white12,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                ),
-              );
-            }),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _AuthField extends StatelessWidget {
-  final TextEditingController controller;
-  final String label;
-  final bool obscureText;
-  final TextInputType? keyboardType;
-  final int? minLines;
-  final int? maxLines;
-  final Widget? suffixIcon;
-  final String? Function(String?)? validator;
-
-  const _AuthField({
-    required this.controller,
-    required this.label,
-    this.obscureText = false,
-    this.keyboardType,
-    this.minLines,
-    this.maxLines,
-    this.suffixIcon,
-    this.validator,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            label,
-            style: const TextStyle(
-              color: _textMuted,
-              fontSize: 12,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-          const SizedBox(height: 6),
-          TextFormField(
-            controller: controller,
-            obscureText: obscureText,
-            keyboardType: keyboardType,
-            minLines: minLines,
-            maxLines: maxLines ?? 1,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 15,
-              fontWeight: FontWeight.w600,
-            ),
-            decoration: _authInputDecoration(
-              hint: label,
-              suffixIcon: suffixIcon,
-            ),
-            validator: validator,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _VehicleTypeField extends StatelessWidget {
-  final String? vehicleType;
-  final ValueChanged<String?> onChanged;
-
-  const _VehicleTypeField({
-    required this.vehicleType,
-    required this.onChanged,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          const Text(
-            'Vehicle Type',
-            style: TextStyle(
-              color: _textMuted,
-              fontSize: 12,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-          const SizedBox(height: 6),
-          DropdownButtonFormField<String>(
-            initialValue: vehicleType,
-            dropdownColor: _surface,
-            iconEnabledColor: _textMuted,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 15,
-              fontWeight: FontWeight.w600,
-            ),
-            decoration: _authInputDecoration(hint: 'Vehicle Type'),
-            items: const [
-              DropdownMenuItem(value: 'Bike', child: Text('Bike')),
-              DropdownMenuItem(
-                value: 'Three Wheeler',
-                child: Text('Three Wheeler'),
-              ),
-              DropdownMenuItem(value: 'Van', child: Text('Van')),
-            ],
-            onChanged: onChanged,
-            validator: (_) {
-              if (vehicleType == null) return 'This field is required';
-              return null;
-            },
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _RegisterActions extends StatelessWidget {
-  final int currentStep;
-  final VoidCallback? onBack;
-  final VoidCallback onNext;
-
-  const _RegisterActions({
-    required this.currentStep,
-    required this.onBack,
-    required this.onNext,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return SafeArea(
-      top: false,
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
-        decoration: const BoxDecoration(
-          color: _appBg,
-          border: Border(top: BorderSide(color: _border)),
+  Widget _option(String option, IconData icon) {
+    final selected = value == option;
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 200),
+      decoration: BoxDecoration(
+        color: selected
+            ? AppColors.brand.withValues(alpha: 0.14)
+            : AppColors.surfaceHigh,
+        borderRadius: BorderRadius.circular(AppRadius.md),
+        border: Border.all(
+          color: selected ? AppColors.brand : Colors.transparent,
+          width: 1.6,
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
+      ),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(AppRadius.md),
+          onTap: () => onChanged(option),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 6),
+            child: Column(
               children: [
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: onBack,
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: onBack == null
-                          ? Colors.white30
-                          : _textMuted,
-                      side: BorderSide(
-                        color: onBack == null ? Colors.white12 : _border,
-                      ),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      minimumSize: const Size.fromHeight(48),
-                    ),
-                    child: const Text('Back'),
-                  ),
+                Icon(
+                  icon,
+                  size: 30,
+                  color: selected ? AppColors.brand : AppColors.textMuted,
                 ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: FilledButton(
-                    onPressed: onNext,
-                    style: _primaryButtonStyle(),
-                    child: Text(currentStep == 2 ? 'Register' : 'Next'),
+                const SizedBox(height: 8),
+                Text(
+                  option,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: selected ? AppColors.text : AppColors.textMuted,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 4),
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Back to login'),
-            ),
-          ],
+          ),
         ),
       ),
     );
   }
-}
-
-class _SurfacePanel extends StatelessWidget {
-  final Widget child;
-  final EdgeInsetsGeometry padding;
-
-  const _SurfacePanel({required this.child, required this.padding});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: _surface,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: _border),
-      ),
-      padding: padding,
-      child: child,
-    );
-  }
-}
-
-ButtonStyle _primaryButtonStyle() {
-  return FilledButton.styleFrom(
-    backgroundColor: _brandOrange,
-    foregroundColor: Colors.white,
-    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-    minimumSize: const Size.fromHeight(48),
-    textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
-  );
-}
-
-InputDecoration _authInputDecoration({
-  required String hint,
-  Widget? suffixIcon,
-}) {
-  return InputDecoration(
-    hintText: hint,
-    suffixIcon: suffixIcon,
-    filled: true,
-    fillColor: _surfaceSoft,
-    enabledBorder: OutlineInputBorder(
-      borderRadius: BorderRadius.circular(8),
-      borderSide: const BorderSide(color: _border),
-    ),
-    focusedBorder: OutlineInputBorder(
-      borderRadius: BorderRadius.circular(8),
-      borderSide: const BorderSide(color: _brandOrange, width: 1.4),
-    ),
-    errorBorder: OutlineInputBorder(
-      borderRadius: BorderRadius.circular(8),
-      borderSide: const BorderSide(color: Colors.redAccent),
-    ),
-    focusedErrorBorder: OutlineInputBorder(
-      borderRadius: BorderRadius.circular(8),
-      borderSide: const BorderSide(color: Colors.redAccent, width: 1.4),
-    ),
-    hintStyle: const TextStyle(color: Color(0xFF777777)),
-    errorStyle: const TextStyle(color: Colors.redAccent),
-    contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-  );
 }

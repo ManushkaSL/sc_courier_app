@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../theme/app_theme.dart';
+
 /// The stages a delivery moves through, each with its own colour so a rider can
 /// tell them apart at a glance instead of reading the badge text.
 ///
@@ -9,43 +11,43 @@ import 'package:flutter/material.dart';
 enum DeliveryStage {
   /// Handed to the rider, not accepted yet.
   assigned(
-    label: 'Assigned',
-    color: Color(0xFF60A5FA),
+    label: 'New',
+    color: AppColors.info,
     icon: Icons.assignment_outlined,
   ),
 
   /// Rider accepted, parcel not collected yet.
   accepted(
     label: 'Accepted',
-    color: Color(0xFFFFB020),
+    color: AppColors.warning,
     icon: Icons.how_to_reg_outlined,
   ),
 
   /// Parcel is with the rider.
   pickedUp(
     label: 'Picked up',
-    color: Color(0xFFA78BFA),
+    color: AppColors.violet,
     icon: Icons.inventory_2_outlined,
   ),
 
   /// On the way to the recipient.
   inTransit(
-    label: 'In transit',
-    color: Color(0xFFF97316),
+    label: 'On the way',
+    color: AppColors.brand,
     icon: Icons.local_shipping_outlined,
   ),
 
   /// Delivered.
   completed(
-    label: 'Completed',
-    color: Color(0xFF4ADE80),
+    label: 'Delivered',
+    color: AppColors.success,
     icon: Icons.check_circle_outline,
   ),
 
   /// Cancelled, failed, or returned.
   cancelled(
     label: 'Cancelled',
-    color: Color(0xFFF87171),
+    color: AppColors.danger,
     icon: Icons.cancel_outlined,
   );
 

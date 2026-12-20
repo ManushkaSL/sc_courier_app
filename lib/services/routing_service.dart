@@ -89,10 +89,15 @@ class RoutingService {
       final uri = Uri.parse(
         'https://nominatim.openstreetmap.org/search?format=json&q=${Uri.encodeComponent('$rawAddress, Sri Lanka')}&limit=1',
       );
-      final response = await http.get(uri, headers: {
-        'User-Agent': 'SC_Courier_Rider_App/1.0',
-        'Accept-Language': 'en',
-      }).timeout(const Duration(seconds: 5));
+      final response = await http
+          .get(
+            uri,
+            headers: {
+              'User-Agent': 'SC_Courier_Rider_App/1.0',
+              'Accept-Language': 'en',
+            },
+          )
+          .timeout(const Duration(seconds: 5));
 
       if (response.statusCode == 200) {
         final list = jsonDecode(response.body) as List<dynamic>?;
@@ -125,9 +130,9 @@ class RoutingService {
     );
 
     try {
-      final response = await http.get(uri, headers: {
-        'User-Agent': 'SC_Courier_Rider_App/1.0',
-      }).timeout(const Duration(seconds: 10));
+      final response = await http
+          .get(uri, headers: {'User-Agent': 'SC_Courier_Rider_App/1.0'})
+          .timeout(const Duration(seconds: 10));
 
       if (response.statusCode != 200) {
         debugPrint('OSRM routing request failed: ${response.statusCode}');

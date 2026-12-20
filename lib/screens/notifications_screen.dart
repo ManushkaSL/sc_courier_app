@@ -4,16 +4,10 @@ import 'package:flutter/material.dart';
 
 import '../models/app_notification.dart';
 import '../services/supabase_service.dart';
+import '../theme/app_theme.dart';
+import '../widgets/app_ui.dart';
 import 'delivery_details_screen.dart';
 
-const _brandOrange = Color(0xFFF97316);
-const _appBg = Color(0xFF151515);
-const _surface = Color(0xFF222222);
-const _border = Color(0xFF343434);
-const _textMuted = Color(0xFFB8B8B8);
-
-/// In-app copy of everything that was pushed to this rider, so a notification
-/// swiped away on the lock screen is not lost.
 class NotificationsScreen extends StatefulWidget {
   const NotificationsScreen({super.key});
 
@@ -55,22 +49,18 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
   }
 
   Future<void> _markAllRead() async {
-    final messenger = ScaffoldMessenger.of(context);
     try {
       await _supabaseService.markAllNotificationsRead();
       if (!mounted) return;
       await _load();
     } catch (e) {
-      messenger.showSnackBar(
-        SnackBar(content: Text('Could not mark all as read: $e')),
-      );
+      if (!mounted) return;
+      showAppSnack(context, 'Could not mark all as read: $e', error: true);
     }
   }
 
   Future<void> _open(AppNotification notification) async {
     if (notification.isUnread) {
-      // Optimistic: the row un-bolds immediately, and a failed write only means
-      // it still looks unread next time.
       setState(() {
         _notifications = [
           for (final item in _notifications)
@@ -89,7 +79,6 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
               item,
         ];
       });
-      // Failure here only means it still looks unread next time.
       unawaited(_supabaseService.markNotificationRead(notification.id));
     }
 
@@ -108,75 +97,96 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: _appBg,
       appBar: AppBar(
-        backgroundColor: _appBg,
-        title: const Text(
-          'Notifications',
-          style: TextStyle(
-            color: Colors.white,
-            fontWeight: FontWeight.w800,
-            fontSize: 18,
-          ),
-        ),
+        title: const Text('Notifications'),
         actions: [
           if (_unreadCount > 0)
-            TextButton(
+            TextButton.icon(
               onPressed: _markAllRead,
-              child: const Text('Mark all read'),
+              icon: const Icon(Icons.done_all_rounded, size: 18),
+              label: const Text('Read all'),
             ),
           const SizedBox(width: 8),
         ],
       ),
-      body: SafeArea(
-        top: false,
-        child: RefreshIndicator(
-          onRefresh: _load,
-          color: _brandOrange,
-          backgroundColor: _surface,
-          child: _buildBody(),
-        ),
+      body: RefreshIndicator(
+        onRefresh: _load,
+        color: AppColors.brand,
+        backgroundColor: AppColors.surfaceHigh,
+        child: _buildBody(),
       ),
     );
   }
 
   Widget _buildBody() {
     if (_isLoading) {
-      return const Center(
-        child: CircularProgressIndicator(color: _brandOrange),
-      );
+      return const Center(child: CircularProgressIndicator());
     }
 
     if (_error != null) {
-      return _MessageState(
-        icon: Icons.error_outline,
-        title: 'Could not load notifications',
-        message: _error!,
-        onRetry: _load,
+      return _Scrollable(
+        child: EmptyState(
+          icon: Icons.cloud_off_rounded,
+          title: 'Couldn\'t load notifications',
+          message: 'Check your connection and try again.',
+          action: OutlinedButton.icon(
+            onPressed: () {
+              setState(() => _isLoading = true);
+              _load();
+            },
+            icon: const Icon(Icons.refresh_rounded),
+            label: const Text('Try again'),
+          ),
+        ),
       );
     }
 
     if (_notifications.isEmpty) {
-      return const _MessageState(
-        icon: Icons.notifications_none,
-        title: 'Nothing yet',
-        message:
-            'New assignments and changes to your deliveries will show up here.',
+      return const _Scrollable(
+        child: EmptyState(
+          icon: Icons.notifications_none_rounded,
+          title: 'You\'re all caught up',
+        ),
       );
     }
 
-    return ListView.separated(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+    final unread = _notifications.where((n) => n.isUnread).toList();
+    final read = _notifications.where((n) => !n.isUnread).toList();
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(20, 4, 20, 28),
       physics: const AlwaysScrollableScrollPhysics(),
-      itemCount: _notifications.length,
-      separatorBuilder: (_, _) => const SizedBox(height: 10),
-      itemBuilder: (context, index) {
-        final notification = _notifications[index];
-        return _NotificationTile(
-          notification: notification,
-          onTap: () => _open(notification),
-        );
-      },
+      children: [
+        if (unread.isNotEmpty) ...[
+          SectionLabel('New · ${unread.length}'),
+          for (final n in unread) _NotificationTile(n, onTap: () => _open(n)),
+          const SizedBox(height: 12),
+        ],
+        if (read.isNotEmpty) ...[
+          const SectionLabel('Earlier'),
+          for (final n in read) _NotificationTile(n, onTap: () => _open(n)),
+        ],
+      ],
+    );
+  }
+}
+
+class _Scrollable extends StatelessWidget {
+  final Widget child;
+
+  const _Scrollable({required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    // Pull-to-refresh needs a scrollable even when there is nothing to list.
+    return LayoutBuilder(
+      builder: (context, constraints) => SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: constraints.maxHeight),
+          child: Center(child: child),
+        ),
+      ),
     );
   }
 }
@@ -185,160 +195,98 @@ class _NotificationTile extends StatelessWidget {
   final AppNotification notification;
   final VoidCallback onTap;
 
-  const _NotificationTile({required this.notification, required this.onTap});
+  const _NotificationTile(this.notification, {required this.onTap});
 
   @override
   Widget build(BuildContext context) {
     final unread = notification.isUnread;
+    final accent = notification.color;
 
-    return Material(
-      color: unread ? notification.color.withValues(alpha: 0.07) : _surface,
-      borderRadius: BorderRadius.circular(10),
-      child: InkWell(
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: AppCard(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(10),
-        child: Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: unread
-                  ? notification.color.withValues(alpha: 0.35)
-                  : _border,
-            ),
-          ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Container(
-                width: 38,
-                height: 38,
-                decoration: BoxDecoration(
-                  color: notification.color.withValues(alpha: 0.14),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Icon(
-                  notification.icon,
-                  color: notification.color,
-                  size: 20,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            notification.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 15,
-                              fontWeight: unread
-                                  ? FontWeight.w800
-                                  : FontWeight.w600,
-                            ),
+        padding: const EdgeInsets.all(14),
+        color: unread ? AppColors.surfaceHigh : AppColors.surface,
+        borderColor: unread ? accent.withValues(alpha: 0.35) : null,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            IconBubble(icon: notification.icon, color: accent, size: 42),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          notification.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: AppColors.text,
+                            fontSize: 15,
+                            fontWeight: unread
+                                ? FontWeight.w800
+                                : FontWeight.w600,
                           ),
                         ),
-                        const SizedBox(width: 8),
-                        Text(
-                          notification.relativeTime,
-                          style: const TextStyle(
-                            color: _textMuted,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        if (unread) ...[
-                          const SizedBox(width: 8),
-                          Container(
-                            width: 8,
-                            height: 8,
-                            decoration: BoxDecoration(
-                              color: notification.color,
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                    if (notification.body.isNotEmpty) ...[
-                      const SizedBox(height: 4),
+                      ),
+                      const SizedBox(width: 8),
                       Text(
-                        notification.body,
+                        notification.relativeTime,
                         style: const TextStyle(
-                          color: _textMuted,
-                          fontSize: 13,
-                          height: 1.35,
+                          color: AppColors.textFaint,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                     ],
+                  ),
+                  if (notification.body.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      notification.body,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: AppColors.textMuted,
+                        fontSize: 13.5,
+                        height: 1.4,
+                      ),
+                    ),
                   ],
+                  if (notification.deliveryId != null) ...[
+                    const SizedBox(height: 8),
+                    const Text(
+                      'View delivery',
+                      style: TextStyle(
+                        color: AppColors.brandLight,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (unread) ...[
+              const SizedBox(width: 8),
+              Container(
+                margin: const EdgeInsets.only(top: 6),
+                width: 9,
+                height: 9,
+                decoration: BoxDecoration(
+                  color: accent,
+                  shape: BoxShape.circle,
                 ),
               ),
-              if (notification.deliveryId != null) ...[
-                const SizedBox(width: 6),
-                const Icon(Icons.chevron_right, color: _textMuted, size: 20),
-              ],
             ],
-          ),
+          ],
         ),
       ),
-    );
-  }
-}
-
-class _MessageState extends StatelessWidget {
-  final IconData icon;
-  final String title;
-  final String message;
-  final VoidCallback? onRetry;
-
-  const _MessageState({
-    required this.icon,
-    required this.title,
-    required this.message,
-    this.onRetry,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    // Wrapped in a scroll view so pull-to-refresh still works when empty.
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(28, 90, 28, 24),
-      physics: const AlwaysScrollableScrollPhysics(),
-      children: [
-        Icon(icon, color: _textMuted, size: 46),
-        const SizedBox(height: 14),
-        Text(
-          title,
-          textAlign: TextAlign.center,
-          style: const TextStyle(
-            color: Colors.white,
-            fontSize: 17,
-            fontWeight: FontWeight.w800,
-          ),
-        ),
-        const SizedBox(height: 8),
-        Text(
-          message,
-          textAlign: TextAlign.center,
-          style: const TextStyle(color: _textMuted, fontSize: 13, height: 1.4),
-        ),
-        if (onRetry != null) ...[
-          const SizedBox(height: 18),
-          Center(
-            child: OutlinedButton(
-              onPressed: onRetry,
-              child: const Text('Try again'),
-            ),
-          ),
-        ],
-      ],
     );
   }
 }

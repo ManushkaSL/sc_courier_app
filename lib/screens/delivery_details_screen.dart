@@ -3,16 +3,13 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 
 import '../models/delivery_status.dart';
+import '../models/delivery_view.dart';
 import '../services/location_service.dart';
 import '../services/supabase_service.dart';
+import '../theme/app_theme.dart';
+import '../utils/launchers.dart';
+import '../widgets/app_ui.dart';
 import 'gps_tracking_screen.dart';
-
-const _brandOrange = Color(0xFFF97316);
-const _successGreen = Color(0xFF4ADE80);
-const _appBg = Color(0xFF151515);
-const _surface = Color(0xFF222222);
-const _border = Color(0xFF343434);
-const _textMuted = Color(0xFFB8B8B8);
 
 class DeliveryDetailsScreen extends StatefulWidget {
   const DeliveryDetailsScreen({super.key});
@@ -44,94 +41,148 @@ class _DeliveryDetailsScreenState extends State<DeliveryDetailsScreen> {
     }
   }
 
+  String? get _id => _delivery == null ? null : DeliveryView(_delivery!).id;
+
   Future<void> _refreshDelivery() async {
-    final id = _textValue(_delivery, const ['id']);
+    final id = _id;
     if (id == null) return;
 
     setState(() => _isRefreshing = true);
     try {
       final latest = await _supabaseService.getDeliveryById(id);
-      if (!mounted) return;
-      if (latest != null) {
-        setState(() => _delivery = latest);
-      }
+      if (mounted && latest != null) setState(() => _delivery = latest);
     } catch (error) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not refresh delivery: $error')),
-      );
+      if (mounted) {
+        showAppSnack(context, "Couldn't refresh: $error", error: true);
+      }
     } finally {
       if (mounted) setState(() => _isRefreshing = false);
     }
   }
 
+  Future<void> _runAction(DeliveryAction action) async {
+    if (action.confirm) {
+      final confirmed = await confirmAction(
+        context,
+        title: 'Mark as delivered?',
+        message: 'Only do this after handing the parcel to the recipient.',
+        confirmLabel: 'Delivered',
+      );
+      if (!confirmed) return;
+    }
+    await _updateStatus(action.status);
+  }
+
   Future<void> _updateStatus(String status) async {
-    final id = _textValue(_delivery, const ['id']);
+    final id = _id;
     if (id == null || _isUpdatingStatus) return;
 
     setState(() => _isUpdatingStatus = true);
     try {
       await _supabaseService.updateDeliveryStatus(id, status);
       if (!mounted) return;
-      setState(() {
-        _delivery = {...?_delivery, 'status': status};
-      });
+      setState(() => _delivery = {...?_delivery, 'status': status});
 
-      // Activate tracking on accept; stop on completion or cancellation
+      // Accepting starts live location; finishing this job stops it. A failed
+      // start is reported, or the rider believes customers can see them.
+      final locationService = LocationService();
+      String? trackingError;
       if (status == 'accepted') {
-        LocationService().startTracking(activeDeliveryId: id);
+        trackingError = await locationService.startTracking(
+          activeDeliveryId: id,
+        );
       } else if (status == 'completed' || status == 'cancelled') {
-        if (LocationService().activeDeliveryId == id) {
-          LocationService().stopTracking();
-        }
+        await _handOffTracking(id);
       }
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Delivery marked ${_formatStatus(status)}')),
-      );
-    } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not update status: $error')),
-      );
+
+      final stage = DeliveryStage.fromStatus(status);
+      if (trackingError != null) {
+        showAppSnack(
+          context,
+          '${stage.label} · live location did not start: $trackingError',
+          error: true,
+          action: SnackBarAction(
+            label: 'Settings',
+            onPressed: locationService.openAppSettings,
+          ),
+        );
+      } else {
+        showAppSnack(context, 'Marked as ${stage.label.toLowerCase()}');
+      }
+    } catch (error) {
+      if (mounted) {
+        showAppSnack(
+          context,
+          error.toString().replaceFirst('Exception: ', ''),
+          error: true,
+        );
+      }
     } finally {
       if (mounted) setState(() => _isUpdatingStatus = false);
     }
   }
 
-  Future<void> _cancelDelivery() async {
-    final id = _textValue(_delivery, const ['id']);
-    if (id == null) return;
-
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: _surface,
-        title: const Text('Cancel Assignment?', style: TextStyle(color: Colors.white)),
-        content: const Text(
-          'Are you sure you want to cancel this delivery assignment? Tracking for this delivery will stop.',
-          style: TextStyle(color: _textMuted),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('No, Keep it'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Yes, Cancel'),
-          ),
-        ],
-      ),
-    );
-
-    if (confirmed == true) {
-      await _updateStatus('cancelled');
+  /// Live location keeps running while any other job is still open, and moves
+  /// to that job; it stops only when this was the last one.
+  Future<void> _handOffTracking(String finishedId) async {
+    final locationService = LocationService();
+    if (!locationService.isTracking) return;
+    try {
+      final remaining = (await _supabaseService.getAssignedDeliveries())
+          .map(DeliveryView.new)
+          .where((v) => v.id != finishedId && v.stage.isOpen)
+          .toList();
+      if (remaining.isEmpty) {
+        await locationService.stopTracking();
+      } else if (locationService.activeDeliveryId == finishedId) {
+        locationService.setActiveDelivery(remaining.first.id);
+      }
+    } catch (_) {
+      // Unknown whether other jobs remain: keep sharing rather than go dark.
     }
   }
 
-  void _openTracking() {
+  /// Gives the job back to dispatch so it can be reassigned. The customer's
+  /// order is not cancelled.
+  Future<void> _releaseDelivery({required bool isNew}) async {
+    final id = _id;
+    if (id == null || _isUpdatingStatus) return;
+
+    final confirmed = await confirmAction(
+      context,
+      title: isNew ? 'Decline this delivery?' : 'Hand this delivery back?',
+      message: isNew
+          ? 'It goes back to dispatch for another rider.'
+          : 'Dispatch will give it to another rider. Only do this if you '
+                'cannot finish it.',
+      confirmLabel: isNew ? 'Decline' : 'Hand back',
+      destructive: true,
+    );
+    if (!confirmed || !mounted) return;
+
+    setState(() => _isUpdatingStatus = true);
+    try {
+      await _supabaseService.releaseDelivery(id);
+      await _handOffTracking(id);
+      if (!mounted) return;
+      showAppSnack(
+        context,
+        isNew ? 'Delivery declined' : 'Delivery handed back to dispatch',
+      );
+      Navigator.pop(context, true);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _isUpdatingStatus = false);
+      showAppSnack(
+        context,
+        error.toString().replaceFirst('Exception: ', ''),
+        error: true,
+      );
+    }
+  }
+
+  void _openMap() {
     Navigator.pushNamed(
       context,
       GpsTrackingScreen.routeName,
@@ -142,743 +193,348 @@ class _DeliveryDetailsScreenState extends State<DeliveryDetailsScreen> {
   @override
   Widget build(BuildContext context) {
     final delivery = _delivery;
+    if (delivery == null) {
+      return Scaffold(
+        appBar: AppBar(),
+        body: const Center(
+          child: EmptyState(
+            icon: Icons.search_off_rounded,
+            title: 'Delivery not found',
+          ),
+        ),
+      );
+    }
+
+    final view = DeliveryView(delivery);
+    final stage = view.stage;
 
     return Scaffold(
-      backgroundColor: _appBg,
       appBar: AppBar(
-        backgroundColor: _appBg,
-        surfaceTintColor: Colors.transparent,
-        title: const Text(
-          'Delivery Details',
-          style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800),
-        ),
+        title: Text(view.reference),
         actions: [
           IconButton(
             onPressed: _isRefreshing ? null : _refreshDelivery,
+            tooltip: 'Refresh',
             icon: _isRefreshing
                 ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: _brandOrange,
-                    ),
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2.4),
                   )
-                : const Icon(Icons.refresh_outlined),
-            tooltip: 'Refresh delivery',
+                : const Icon(Icons.refresh_rounded),
           ),
-          const SizedBox(width: 8),
-        ],
-      ),
-      body: SafeArea(
-        top: false,
-        child: delivery == null
-            ? const _MissingDelivery()
-            : RefreshIndicator(
-                onRefresh: _refreshDelivery,
-                color: _brandOrange,
-                backgroundColor: _surface,
-                child: ListView(
-                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
-                  children: [
-                    _SummaryPanel(delivery: delivery),
-                    const SizedBox(height: 14),
-                    _SectionPanel(
-                      title: 'Route',
-                      icon: Icons.route_outlined,
-                      children: [
-                        _DetailLine(
-                          icon: Icons.inventory_2_outlined,
-                          label: 'Pickup',
-                          value: _textValue(delivery, const [
-                            'pickup_address',
-                            'pickLocation',
-                            'pick_location',
-                            'sender_address',
-                          ]),
-                        ),
-                        _DetailLine(
-                          icon: Icons.location_on_outlined,
-                          label: 'Dropoff',
-                          value: _textValue(delivery, const [
-                            'delivery_address',
-                            'dropLocation',
-                            'drop_location',
-                            'dropoff_address',
-                          ]),
-                        ),
-                      ],
-                    ),
-                    if (_hasCoordinates(delivery)) ...[
-                      const SizedBox(height: 14),
-                      _RouteMapPreview(
-                        delivery: delivery,
-                        onOpenMap: _openTracking,
+          if (stage.isOpen && stage != DeliveryStage.assigned)
+            PopupMenuButton<String>(
+              tooltip: 'More',
+              icon: const Icon(Icons.more_vert_rounded),
+              onSelected: (_) => _releaseDelivery(isNew: false),
+              itemBuilder: (_) => const [
+                PopupMenuItem(
+                  value: 'cancel',
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.undo_rounded,
+                        color: AppColors.danger,
+                        size: 20,
                       ),
+                      SizedBox(width: 10),
+                      Text('Hand back to dispatch'),
                     ],
-                    const SizedBox(height: 14),
-                    _SectionPanel(
-                      title: 'Recipient',
-                      icon: Icons.person_outline,
-                      children: [
-                        _DetailLine(
-                          icon: Icons.badge_outlined,
-                          label: 'Name',
-                          value: _textValue(delivery, const [
-                            'recipient_name',
-                            'receiver_name',
-                            'customer_name',
-                          ]),
-                        ),
-                        _DetailLine(
-                          icon: Icons.call_outlined,
-                          label: 'Phone',
-                          value: _textValue(delivery, const [
-                            'recipient_phone',
-                            'receiver_phone',
-                            'customer_phone',
-                          ]),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    _SectionPanel(
-                      title: 'Parcel',
-                      icon: Icons.inventory_2_outlined,
-                      children: [
-                        _DetailLine(
-                          icon: Icons.description_outlined,
-                          label: 'Package',
-                          value: _textValue(delivery, const [
-                            'package_description',
-                            'description',
-                            'parcel_description',
-                          ]),
-                        ),
-                        _DetailLine(
-                          icon: Icons.straighten_outlined,
-                          label: 'Distance',
-                          value: _distanceValue(delivery),
-                        ),
-                        _DetailLine(
-                          icon: Icons.payments_outlined,
-                          label: 'Price',
-                          value: _priceValue(delivery),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    _SectionPanel(
-                      title: 'Timeline',
-                      icon: Icons.schedule_outlined,
-                      children: [
-                        _DetailLine(
-                          icon: Icons.add_circle_outline,
-                          label: 'Created',
-                          value: _dateValue(delivery, const [
-                            'created_at',
-                            'createdAt',
-                            'created_at_iso',
-                          ]),
-                        ),
-                        _DetailLine(
-                          icon: Icons.update_outlined,
-                          label: 'Updated',
-                          value: _dateValue(delivery, const [
-                            'updated_at',
-                            'updatedAt',
-                          ]),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    _StatusActions(
-                      currentStatus: _textValue(delivery, const ['status']),
-                      isUpdating: _isUpdatingStatus,
-                      onStatusSelected: _updateStatus,
-                      onOpenTracking: _openTracking,
-                      onCancel: _cancelDelivery,
-                    ),
-                  ],
-                ),
-              ),
-      ),
-    );
-  }
-}
-
-class _SummaryPanel extends StatelessWidget {
-  final Map<String, dynamic> delivery;
-
-  const _SummaryPanel({required this.delivery});
-
-  @override
-  Widget build(BuildContext context) {
-    final code =
-        _textValue(delivery, const ['tracking_code', 'parcel_id', 'id']) ??
-        'N/A';
-    final status = _textValue(delivery, const ['status']) ?? 'unknown';
-
-    return _SurfacePanel(
-      padding: const EdgeInsets.all(16),
-      child: Row(
-        children: [
-          Container(
-            width: 46,
-            height: 46,
-            decoration: BoxDecoration(
-              color: _brandOrange.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: const Icon(
-              Icons.local_shipping_outlined,
-              color: _brandOrange,
-            ),
-          ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  _shortCode(code),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 20,
-                    fontWeight: FontWeight.w900,
                   ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  code,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: _textMuted, fontSize: 12),
                 ),
               ],
             ),
-          ),
-          const SizedBox(width: 10),
-          _StatusPill(status: status),
+          const SizedBox(width: 4),
         ],
+      ),
+      body: RefreshIndicator(
+        onRefresh: _refreshDelivery,
+        color: AppColors.brand,
+        backgroundColor: AppColors.surface,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+          children: [
+            _ProgressCard(view: view),
+            const SizedBox(height: 14),
+            AppCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  RouteStops(
+                    pickup: view.pickupAddress,
+                    dropoff: view.dropAddress,
+                    highlightDropoff: !view.isHeadingToPickup,
+                    onNavigatePickup:
+                        view.pickupAddress == null && view.pickupPoint == null
+                        ? null
+                        : () => navigateTo(
+                            context,
+                            point: view.pickupPoint,
+                            address: view.pickupAddress,
+                          ),
+                    onNavigateDropoff:
+                        view.dropAddress == null && view.dropPoint == null
+                        ? null
+                        : () => navigateTo(
+                            context,
+                            point: view.dropPoint,
+                            address: view.dropAddress,
+                          ),
+                  ),
+                  if (view.pickupPoint != null || view.dropPoint != null) ...[
+                    const SizedBox(height: 16),
+                    _RoutePreview(view: view, onTap: _openMap),
+                  ] else ...[
+                    const SizedBox(height: 14),
+                    OutlinedButton.icon(
+                      onPressed: _openMap,
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size.fromHeight(46),
+                      ),
+                      icon: const Icon(Icons.map_outlined, size: 20),
+                      label: const Text('Open live map'),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 24),
+            const SectionLabel('People'),
+            AppCard(
+              child: Column(
+                children: [
+                  ContactRow(
+                    role: 'Recipient',
+                    name: view.recipientName,
+                    phone: view.recipientPhone,
+                    color: AppColors.brand,
+                  ),
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 14),
+                    child: Divider(),
+                  ),
+                  ContactRow(
+                    role: 'Sender',
+                    name: view.senderName,
+                    phone: view.senderPhone,
+                    color: AppColors.info,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 24),
+            const SectionLabel('Parcel'),
+            _ParcelFacts(view: view),
+            const SizedBox(height: 24),
+            const SectionLabel('Timeline'),
+            AppCard(
+              child: Column(
+                children: [
+                  _TimeRow(
+                    icon: Icons.event_rounded,
+                    label: 'Scheduled',
+                    value: view.scheduledAt,
+                  ),
+                  _TimeRow(
+                    icon: Icons.add_circle_outline_rounded,
+                    label: 'Created',
+                    value: view.createdAt,
+                  ),
+                  _TimeRow(
+                    icon: Icons.update_rounded,
+                    label: 'Last update',
+                    value: view.updatedAt,
+                    isLast: true,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+      bottomNavigationBar: _ActionBar(
+        view: view,
+        isBusy: _isUpdatingStatus,
+        onAction: _runAction,
+        onDecline: () => _releaseDelivery(isNew: true),
+        onOpenMap: _openMap,
       ),
     );
   }
 }
 
-class _StatusActions extends StatelessWidget {
-  final String? currentStatus;
-  final bool isUpdating;
-  final ValueChanged<String> onStatusSelected;
-  final VoidCallback onOpenTracking;
-  final VoidCallback? onCancel;
+class _ProgressCard extends StatelessWidget {
+  final DeliveryView view;
 
-  const _StatusActions({
-    required this.currentStatus,
-    required this.isUpdating,
-    required this.onStatusSelected,
-    required this.onOpenTracking,
-    this.onCancel,
-  });
-
-  static const List<_StatusStep> _steps = [
-    _StatusStep(
-      'accepted',
-      'Accepted',
-      'Job accepted',
-      Icons.how_to_reg_outlined,
-    ),
-    _StatusStep(
-      'picked_up',
-      'Picked up',
-      'Parcel collected',
-      Icons.inventory_2_outlined,
-    ),
-    _StatusStep(
-      'in_transit',
-      'In transit',
-      'On the way',
-      Icons.local_shipping_outlined,
-    ),
-    _StatusStep(
-      'completed',
-      'Completed',
-      'Delivered to recipient',
-      Icons.flag_outlined,
-    ),
-  ];
+  const _ProgressCard({required this.view});
 
   @override
   Widget build(BuildContext context) {
-    final status = currentStatus ?? 'pending';
-    final currentIndex = _steps.indexWhere((step) => step.key == status);
-    // 'pending' (and anything unknown) sits before the first step, so the whole
-    // track reads as upcoming and 'Accepted' becomes the next action.
-    final nextIndex = currentIndex + 1 < _steps.length ? currentIndex + 1 : -1;
+    final stage = view.stage;
+    final cancelled = stage == DeliveryStage.cancelled;
 
-    final isNewAssignment = status == 'pending' || status == 'assigned';
-    final isActiveDelivery = status == 'accepted' || status == 'picked_up' || status == 'in_transit';
-    final isCancelled = status == 'cancelled';
-    final isCompleted = status == 'completed';
-
-    return _SurfacePanel(
-      padding: const EdgeInsets.all(16),
+    return AppCard(
+      padding: const EdgeInsets.all(18),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
-              const Icon(
-                Icons.task_alt_outlined,
-                color: _brandOrange,
-                size: 20,
-              ),
-              const SizedBox(width: 8),
-              const Expanded(
-                child: Text(
-                  'Actions',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w800,
-                  ),
+              IconBubble(icon: stage.icon, color: stage.color, size: 46),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      stage.label,
+                      style: const TextStyle(
+                        color: AppColors.text,
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      cancelled
+                          ? 'This delivery was cancelled'
+                          : view.stepNumber == 0
+                          ? 'Waiting for you to accept'
+                          : 'Step ${view.stepNumber} of 4',
+                      style: const TextStyle(
+                        color: AppColors.textMuted,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              if (isUpdating)
-                const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: _brandOrange,
-                  ),
-                ),
             ],
           ),
-          const SizedBox(height: 14),
-
-          // 1. New Assignment: Accept or Cancel
-          if (isNewAssignment) ...[
+          if (!cancelled) ...[
+            const SizedBox(height: 18),
+            StageProgress(
+              step: view.stepNumber,
+              color: stage == DeliveryStage.completed
+                  ? AppColors.success
+                  : AppColors.brand,
+            ),
+            const SizedBox(height: 8),
             Row(
               children: [
-                Expanded(
-                  child: SizedBox(
-                    height: 48,
-                    child: FilledButton.icon(
-                      onPressed: isUpdating ? null : () => onStatusSelected('accepted'),
-                      icon: const Icon(Icons.check_circle_outline, size: 20),
-                      label: const Text('Accept Delivery', style: TextStyle(fontWeight: FontWeight.w700)),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: _successGreen,
-                        foregroundColor: Colors.black,
+                for (var i = 0; i < DeliveryView.stepLabels.length; i++)
+                  Expanded(
+                    child: Text(
+                      DeliveryView.stepLabels[i],
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: i < view.stepNumber
+                            ? AppColors.text
+                            : AppColors.textFaint,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
                   ),
-                ),
-                if (onCancel != null) ...[
-                  const SizedBox(width: 10),
-                  SizedBox(
-                    height: 48,
-                    child: OutlinedButton.icon(
-                      onPressed: isUpdating ? null : onCancel,
-                      icon: const Icon(Icons.close, size: 18, color: Colors.redAccent),
-                      label: const Text('Decline', style: TextStyle(color: Colors.redAccent)),
-                      style: OutlinedButton.styleFrom(
-                        side: const BorderSide(color: Colors.redAccent),
-                      ),
-                    ),
-                  ),
-                ],
               ],
             ),
-            const SizedBox(height: 12),
-          ] else if (isActiveDelivery) ...[
-            // 2. Active Delivery: Start Turn-by-Turn Navigation
-            SizedBox(
-              height: 50,
-              child: FilledButton.icon(
-                onPressed: onOpenTracking,
-                icon: const Icon(Icons.navigation, size: 20),
-                label: const Text(
-                  'Start Navigation (Google Maps Style)',
-                  style: TextStyle(fontWeight: FontWeight.w700),
-                ),
-                style: FilledButton.styleFrom(
-                  backgroundColor: _brandOrange,
-                  foregroundColor: Colors.white,
-                ),
-              ),
-            ),
-            if (onCancel != null) ...[
-              const SizedBox(height: 8),
-              Center(
-                child: TextButton.icon(
-                  onPressed: isUpdating ? null : onCancel,
-                  icon: const Icon(Icons.cancel_outlined, size: 16, color: Colors.redAccent),
-                  label: const Text(
-                    'Cancel Assignment',
-                    style: TextStyle(color: Colors.redAccent, fontSize: 13),
-                  ),
-                ),
-              ),
-            ],
-            const SizedBox(height: 12),
-          ] else if (isCompleted) ...[
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: _successGreen.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: _successGreen.withValues(alpha: 0.3)),
-              ),
-              child: const Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(Icons.check_circle, color: _successGreen, size: 20),
-                  SizedBox(width: 8),
-                  Text(
-                    'Parcel Delivered Successfully',
-                    style: TextStyle(color: _successGreen, fontWeight: FontWeight.w700),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 12),
-          ] else if (isCancelled) ...[
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: Colors.redAccent.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: Colors.redAccent.withValues(alpha: 0.3)),
-              ),
-              child: const Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(Icons.cancel, color: Colors.redAccent, size: 20),
-                  SizedBox(width: 8),
-                  Text(
-                    'Assignment Cancelled',
-                    style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.w700),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 12),
           ],
-
-          Row(
-            children: [
-              Text(
-                'PROGRESS',
-                style: TextStyle(
-                  color: _textMuted.withValues(alpha: 0.75),
-                  fontSize: 11,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1.1,
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(child: Container(height: 1, color: _border)),
-              const SizedBox(width: 10),
-              Text(
-                '${currentIndex + 1}/${_steps.length}',
-                style: const TextStyle(
-                  color: _textMuted,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          for (var i = 0; i < _steps.length; i++)
-            _StatusStepTile(
-              step: _steps[i],
-              isDone: i < currentIndex,
-              isCurrent: i == currentIndex,
-              isNext: i == nextIndex,
-              isLast: i == _steps.length - 1,
-              onTap: isUpdating || i == currentIndex
-                  ? null
-                  : () => onStatusSelected(_steps[i].key),
-            ),
         ],
       ),
     );
   }
 }
 
-class _StatusStep {
-  final String key;
-  final String label;
-  final String caption;
-  final IconData icon;
+class _ParcelFacts extends StatelessWidget {
+  final DeliveryView view;
 
-  const _StatusStep(this.key, this.label, this.caption, this.icon);
+  const _ParcelFacts({required this.view});
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      children: [
+        SizedBox(
+          width: double.infinity,
+          child: FactCell(
+            icon: Icons.inventory_2_outlined,
+            label: 'Package',
+            value: view.packageDescription,
+          ),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: FactCell(
+                icon: Icons.scale_outlined,
+                label: 'Weight',
+                value: view.weightText,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: FactCell(
+                icon: Icons.straighten_rounded,
+                label: 'Distance',
+                value: view.distanceText,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          width: double.infinity,
+          child: FactCell(
+            icon: Icons.payments_outlined,
+            label: 'Price',
+            value: view.priceText,
+          ),
+        ),
+      ],
+    );
+  }
 }
 
-class _StatusStepTile extends StatelessWidget {
-  final _StatusStep step;
-  final bool isDone;
-  final bool isCurrent;
-  final bool isNext;
+class _TimeRow extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final DateTime? value;
   final bool isLast;
-  final VoidCallback? onTap;
 
-  const _StatusStepTile({
-    required this.step,
-    required this.isDone,
-    required this.isCurrent,
-    required this.isNext,
-    required this.isLast,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final accent = step.key == 'completed' ? _successGreen : _brandOrange;
-    final isActive = isDone || isCurrent;
-
-    return Material(
-      color: isCurrent ? accent.withValues(alpha: 0.07) : Colors.transparent,
-      borderRadius: BorderRadius.circular(8),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(8),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-          child: IntrinsicHeight(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Column(
-                  children: [
-                    Container(
-                      width: 28,
-                      height: 28,
-                      decoration: BoxDecoration(
-                        color: isDone ? accent : Colors.transparent,
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: isActive ? accent : _border,
-                          width: 2,
-                        ),
-                      ),
-                      child: Icon(
-                        isDone ? Icons.check : step.icon,
-                        size: 15,
-                        color: isDone
-                            ? Colors.black
-                            : isCurrent
-                            ? accent
-                            : _textMuted.withValues(alpha: 0.55),
-                      ),
-                    ),
-                    if (!isLast)
-                      Expanded(
-                        child: Container(
-                          width: 2,
-                          margin: const EdgeInsets.symmetric(vertical: 4),
-                          color: isDone ? accent : _border,
-                        ),
-                      ),
-                  ],
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Padding(
-                    padding: EdgeInsets.only(bottom: isLast ? 0 : 14),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          step.label,
-                          style: TextStyle(
-                            color: isActive ? Colors.white : _textMuted,
-                            fontSize: 15,
-                            fontWeight: isCurrent
-                                ? FontWeight.w800
-                                : FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          isCurrent ? 'Current status' : step.caption,
-                          style: TextStyle(
-                            color: isCurrent
-                                ? accent
-                                : _textMuted.withValues(alpha: 0.7),
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Align(
-                  alignment: Alignment.topCenter,
-                  child: _StepTrailing(
-                    accent: accent,
-                    isCurrent: isCurrent,
-                    isNext: isNext,
-                    enabled: onTap != null,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _StepTrailing extends StatelessWidget {
-  final Color accent;
-  final bool isCurrent;
-  final bool isNext;
-  final bool enabled;
-
-  const _StepTrailing({
-    required this.accent,
-    required this.isCurrent,
-    required this.isNext,
-    required this.enabled,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    if (isCurrent) {
-      return Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        decoration: BoxDecoration(
-          color: accent.withValues(alpha: 0.14),
-          borderRadius: BorderRadius.circular(30),
-        ),
-        child: Text(
-          'Now',
-          style: TextStyle(
-            color: accent,
-            fontSize: 11,
-            fontWeight: FontWeight.w800,
-          ),
-        ),
-      );
-    }
-
-    if (isNext) {
-      return Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-        decoration: BoxDecoration(
-          color: enabled ? accent : accent.withValues(alpha: 0.3),
-          borderRadius: BorderRadius.circular(30),
-        ),
-        child: const Text(
-          'Mark',
-          style: TextStyle(
-            color: Colors.white,
-            fontSize: 12,
-            fontWeight: FontWeight.w800,
-          ),
-        ),
-      );
-    }
-
-    return Icon(
-      Icons.chevron_right,
-      size: 20,
-      color: _textMuted.withValues(alpha: enabled ? 0.45 : 0.2),
-    );
-  }
-}
-
-class _SectionPanel extends StatelessWidget {
-  final String title;
-  final IconData icon;
-  final List<Widget> children;
-
-  const _SectionPanel({
-    required this.title,
-    required this.icon,
-    required this.children,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return _SurfacePanel(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Icon(icon, color: _brandOrange, size: 20),
-              const SizedBox(width: 8),
-              Text(
-                title,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          ...children,
-        ],
-      ),
-    );
-  }
-}
-
-class _DetailLine extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final String? value;
-
-  const _DetailLine({
+  const _TimeRow({
     required this.icon,
     required this.label,
     required this.value,
+    this.isLast = false,
   });
 
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.only(bottom: 11),
+      padding: EdgeInsets.only(bottom: isLast ? 0 : 14),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(icon, color: _textMuted, size: 18),
-          const SizedBox(width: 10),
-          SizedBox(
-            width: 76,
+          Icon(icon, size: 18, color: AppColors.textFaint),
+          const SizedBox(width: 12),
+          Expanded(
             child: Text(
               label,
               style: const TextStyle(
-                color: _textMuted,
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
+                color: AppColors.textMuted,
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
               ),
             ),
           ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              value == null || value!.trim().isEmpty ? 'Not set' : value!,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 13,
-                height: 1.35,
-                fontWeight: FontWeight.w600,
-              ),
+          Text(
+            formatDateTime(value),
+            style: TextStyle(
+              color: value == null ? AppColors.textFaint : AppColors.text,
+              fontSize: 14,
+              fontWeight: FontWeight.w700,
             ),
           ),
         ],
@@ -887,229 +543,184 @@ class _DetailLine extends StatelessWidget {
   }
 }
 
-class _StatusPill extends StatelessWidget {
-  final String status;
-
-  const _StatusPill({required this.status});
-
-  @override
-  Widget build(BuildContext context) {
-    final stage = DeliveryStage.fromStatus(status);
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: stage.color.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(30),
-        border: Border.all(color: stage.color.withValues(alpha: 0.35)),
-      ),
-      child: Text(
-        DeliveryStage.labelFor(status),
-        style: TextStyle(
-          color: stage.color,
-          fontSize: 12,
-          fontWeight: FontWeight.w800,
-        ),
-      ),
-    );
-  }
-}
-
-class _SurfacePanel extends StatelessWidget {
-  final Widget child;
-  final EdgeInsetsGeometry padding;
-
-  const _SurfacePanel({required this.child, required this.padding});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: _surface,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: _border),
-      ),
-      padding: padding,
-      child: child,
-    );
-  }
-}
-
-class _MissingDelivery extends StatelessWidget {
-  const _MissingDelivery();
-
-  @override
-  Widget build(BuildContext context) {
-    return const Center(
-      child: Text(
-        'Delivery details are not available.',
-        style: TextStyle(color: _textMuted),
-      ),
-    );
-  }
-}
-
-String? _textValue(Map<String, dynamic>? data, List<String> keys) {
-  if (data == null) return null;
-  for (final key in keys) {
-    final value = data[key];
-    if (value == null) continue;
-    final text = value.toString().trim();
-    if (text.isNotEmpty) return text;
-  }
-  return null;
-}
-
-String? _distanceValue(Map<String, dynamic> delivery) {
-  final value = _textValue(delivery, const ['distance', 'distance_km']);
-  if (value == null) return null;
-  final number = num.tryParse(value);
-  if (number == null) return '$value km';
-  return '${number.toStringAsFixed(number % 1 == 0 ? 0 : 1)} km';
-}
-
-String? _priceValue(Map<String, dynamic> delivery) {
-  final value = _textValue(delivery, const ['price', 'amount', 'delivery_fee']);
-  if (value == null) return null;
-  final number = num.tryParse(value);
-  if (number == null) return value;
-  return 'LKR ${number.toStringAsFixed(2)}';
-}
-
-String? _dateValue(Map<String, dynamic> delivery, List<String> keys) {
-  final value = _textValue(delivery, keys);
-  if (value == null) return null;
-  final parsed = DateTime.tryParse(value);
-  if (parsed == null) return value;
-  final local = parsed.toLocal();
-  final date =
-      '${local.year.toString().padLeft(4, '0')}-${local.month.toString().padLeft(2, '0')}-${local.day.toString().padLeft(2, '0')}';
-  final time =
-      '${local.hour.toString().padLeft(2, '0')}:${local.minute.toString().padLeft(2, '0')}';
-  return '$date $time';
-}
-
-String _shortCode(String code) {
-  if (code.length <= 12) return code;
-  return code.substring(0, 12);
-}
-
-String _formatStatus(String status) {
-  final text = status.replaceAll('_', ' ').trim();
-  if (text.isEmpty) return 'Unknown';
-  return text[0].toUpperCase() + text.substring(1);
-}
-
-bool _hasCoordinates(Map<String, dynamic> delivery) {
-  final pLat = delivery['pickup_latitude'] ?? delivery['pickup_lat'];
-  final dLat = delivery['delivery_latitude'] ?? delivery['drop_lat'];
-  return pLat != null || dLat != null;
-}
-
-class _RouteMapPreview extends StatelessWidget {
-  final Map<String, dynamic> delivery;
+/// Pinned bottom bar holding the one action that moves the job forward.
+class _ActionBar extends StatelessWidget {
+  final DeliveryView view;
+  final bool isBusy;
+  final ValueChanged<DeliveryAction> onAction;
+  final VoidCallback onDecline;
   final VoidCallback onOpenMap;
 
-  const _RouteMapPreview({
-    required this.delivery,
+  const _ActionBar({
+    required this.view,
+    required this.isBusy,
+    required this.onAction,
+    required this.onDecline,
     required this.onOpenMap,
   });
 
   @override
   Widget build(BuildContext context) {
-    final pLat = _asDouble(delivery['pickup_latitude'] ?? delivery['pickup_lat']);
-    final pLng = _asDouble(delivery['pickup_longitude'] ?? delivery['pickup_lng']);
-    final dLat = _asDouble(delivery['delivery_latitude'] ?? delivery['drop_lat']);
-    final dLng = _asDouble(delivery['delivery_longitude'] ?? delivery['drop_lng']);
+    final stage = view.stage;
+    final action = view.nextAction;
 
-    LatLng? pickupPoint;
-    if (pLat != null && pLng != null) pickupPoint = LatLng(pLat, pLng);
-
-    LatLng? dropPoint;
-    if (dLat != null && dLng != null) dropPoint = LatLng(dLat, dLng);
-
-    final center = pickupPoint ?? dropPoint ?? const LatLng(6.9271, 79.8612);
-
-    final markers = <Marker>[
-      if (pickupPoint != null)
-        Marker(
-          point: pickupPoint,
-          width: 36,
-          height: 36,
-          child: Container(
-            decoration: const BoxDecoration(
-              color: Color(0xFF38BDF8),
-              shape: BoxShape.circle,
-              boxShadow: [BoxShadow(color: Colors.black45, blurRadius: 4)],
-            ),
-            child: const Icon(Icons.inventory_2_outlined, color: Colors.white, size: 18),
-          ),
+    Widget content;
+    if (stage == DeliveryStage.completed) {
+      content = const InlineBanner(
+        message: 'Delivered. Nice work!',
+        color: AppColors.success,
+        icon: Icons.verified_rounded,
+      );
+    } else if (stage == DeliveryStage.cancelled) {
+      content = const InlineBanner(
+        message: 'This delivery was cancelled.',
+        icon: Icons.cancel_outlined,
+      );
+    } else if (action == null) {
+      return const SizedBox.shrink();
+    } else {
+      final primary = FilledButton.icon(
+        onPressed: isBusy ? null : () => onAction(action),
+        style: FilledButton.styleFrom(
+          backgroundColor: stage == DeliveryStage.inTransit
+              ? AppColors.success
+              : AppColors.brand,
+          foregroundColor: stage == DeliveryStage.inTransit
+              ? Colors.black
+              : Colors.white,
         ),
-      if (dropPoint != null)
-        Marker(
-          point: dropPoint,
-          width: 36,
-          height: 36,
-          child: Container(
-            decoration: const BoxDecoration(
-              color: Color(0xFFA78BFA),
-              shape: BoxShape.circle,
-              boxShadow: [BoxShadow(color: Colors.black45, blurRadius: 4)],
+        icon: isBusy
+            ? const SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2.4,
+                  color: Colors.white,
+                ),
+              )
+            : Icon(action.icon),
+        label: Text(action.label),
+      );
+
+      content = Row(
+        children: [
+          if (stage == DeliveryStage.assigned)
+            OutlinedButton(
+              onPressed: isBusy ? null : onDecline,
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(110, 54),
+                foregroundColor: AppColors.danger,
+                side: BorderSide(
+                  color: AppColors.danger.withValues(alpha: 0.5),
+                ),
+              ),
+              child: const Text('Decline'),
+            )
+          else
+            IconButton(
+              onPressed: onOpenMap,
+              tooltip: 'Live map',
+              style: IconButton.styleFrom(
+                backgroundColor: AppColors.surfaceHighest,
+                fixedSize: const Size(54, 54),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(AppRadius.md),
+                ),
+              ),
+              icon: const Icon(Icons.map_outlined),
             ),
-            child: const Icon(Icons.location_on_outlined, color: Colors.white, size: 18),
-          ),
+          const SizedBox(width: 10),
+          Expanded(child: primary),
+        ],
+      );
+    }
+
+    return Container(
+      decoration: const BoxDecoration(
+        color: AppColors.background,
+        border: Border(top: BorderSide(color: AppColors.border)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 12),
+          child: content,
         ),
-    ];
+      ),
+    );
+  }
+}
+
+class _RoutePreview extends StatelessWidget {
+  final DeliveryView view;
+  final VoidCallback onTap;
+
+  const _RoutePreview({required this.view, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final pickup = view.pickupPoint;
+    final drop = view.dropPoint;
+    final points = [?pickup, ?drop];
 
     return ClipRRect(
-      borderRadius: BorderRadius.circular(12),
-      child: Container(
-        height: 180,
-        decoration: BoxDecoration(
-          border: Border.all(color: _border),
-          borderRadius: BorderRadius.circular(12),
-        ),
+      borderRadius: BorderRadius.circular(AppRadius.md),
+      child: SizedBox(
+        height: 170,
         child: Stack(
           children: [
             FlutterMap(
               options: MapOptions(
-                initialCenter: center,
+                initialCenter: points.first,
                 initialZoom: 13,
+                initialCameraFit: points.length > 1
+                    ? CameraFit.bounds(
+                        bounds: LatLngBounds.fromPoints(points),
+                        padding: const EdgeInsets.all(36),
+                      )
+                    : null,
                 interactionOptions: const InteractionOptions(
-                  flags: InteractiveFlag.pinchZoom | InteractiveFlag.drag,
+                  flags: InteractiveFlag.none,
                 ),
+                onTap: (_, _) => onTap(),
               ),
               children: [
                 TileLayer(
                   urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
                   userAgentPackageName: 'com.example.sc_courier',
                 ),
-                if (pickupPoint != null && dropPoint != null)
+                if (pickup != null && drop != null)
                   PolylineLayer(
                     polylines: [
                       Polyline(
-                        points: [pickupPoint, dropPoint],
-                        strokeWidth: 3,
-                        color: const Color(0xFF3B82F6),
-                        pattern: StrokePattern.dashed(segments: const [8, 8]),
+                        points: [pickup, drop],
+                        strokeWidth: 4,
+                        color: AppColors.brand,
+                        pattern: StrokePattern.dashed(segments: const [10, 8]),
                       ),
                     ],
                   ),
-                MarkerLayer(markers: markers),
+                MarkerLayer(
+                  markers: [
+                    if (pickup != null) _marker(pickup, AppColors.info),
+                    if (drop != null) _marker(drop, AppColors.brand),
+                  ],
+                ),
               ],
             ),
             Positioned(
-              right: 8,
-              bottom: 8,
-              child: FilledButton.tonalIcon(
-                onPressed: onOpenMap,
-                icon: const Icon(Icons.fullscreen, size: 16),
-                label: const Text('Live Map', style: TextStyle(fontSize: 12)),
+              right: 10,
+              bottom: 10,
+              child: FilledButton.icon(
+                onPressed: onTap,
                 style: FilledButton.styleFrom(
-                  backgroundColor: Colors.black87,
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  minimumSize: const Size(0, 38),
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  backgroundColor: AppColors.background.withValues(alpha: 0.9),
+                  foregroundColor: AppColors.text,
                 ),
+                icon: const Icon(Icons.open_in_full_rounded, size: 16),
+                label: const Text('Live map', style: TextStyle(fontSize: 13)),
               ),
             ),
           ],
@@ -1118,10 +729,19 @@ class _RouteMapPreview extends StatelessWidget {
     );
   }
 
-  double? _asDouble(dynamic val) {
-    if (val == null) return null;
-    if (val is num) return val.toDouble();
-    if (val is String) return double.tryParse(val.trim());
-    return null;
+  Marker _marker(LatLng point, Color color) {
+    return Marker(
+      point: point,
+      width: 26,
+      height: 26,
+      child: Container(
+        decoration: BoxDecoration(
+          color: color,
+          shape: BoxShape.circle,
+          border: Border.all(color: Colors.white, width: 3),
+          boxShadow: const [BoxShadow(color: Colors.black45, blurRadius: 6)],
+        ),
+      ),
+    );
   }
 }
